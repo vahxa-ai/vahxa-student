@@ -55,12 +55,20 @@ const StudentCard: React.FC<{ s: AdminStudent; onChange: (s: AdminStudent) => vo
         <div className="min-w-0">
           <p className="font-semibold text-gray-800">{s.name}{s.age ? <span className="text-gray-400 font-normal"> · {s.age}</span> : null}</p>
           <p className="text-xs text-gray-500">{s.email ?? "not signed in yet"}</p>
-          <p className="text-xs text-gray-500 mt-0.5">{[s.grade, s.school, s.location].filter(Boolean).join(" · ") || "—"}</p>
+          <p className="text-xs text-gray-500 mt-0.5">{[s.profile_type === "professional" ? `Professional${s.occupation ? ` (${s.occupation})` : ""}` : null,
+            s.grade, s.school, s.location].filter(Boolean).join(" · ") || "—"}</p>
         </div>
         {s.status && <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${STATUS_STYLE[s.status]}`}>
           {s.status.replace("_", " ")}</span>}
       </div>
 
+      {!s.consent_required ? (
+      <div className="mt-3 rounded-lg bg-gray-50 border border-gray-100 px-3 py-2.5 text-xs text-gray-600">
+        <p className="flex items-center gap-1.5 font-semibold text-gray-700">
+          <ShieldCheck size={13} className="text-emerald-500" /> Parental consent: not required (18 or older)
+        </p>
+      </div>
+      ) : (
       <div className="mt-3 rounded-lg bg-gray-50 border border-gray-100 px-3 py-2.5 text-xs text-gray-600 space-y-0.5">
         <p className="flex items-center gap-1.5 font-semibold text-gray-700">
           {c?.status === "granted" ? <ShieldCheck size={13} className="text-emerald-500" /> : <ShieldAlert size={13} className="text-amber-500" />}
@@ -74,6 +82,7 @@ const StudentCard: React.FC<{ s: AdminStudent; onChange: (s: AdminStudent) => vo
         {c?.status === "pending" && <p>Requested {fmt(c.requested_at)}</p>}
         {c?.revoked_at && <p>Withdrawn/declined {fmt(c.revoked_at)}</p>}
       </div>
+      )}
       {s.status_note && <p className="text-xs text-gray-500 mt-2">Note: {s.status_note}</p>}
 
       {s.status && ACTIONS_FOR[s.status].length > 0 && (

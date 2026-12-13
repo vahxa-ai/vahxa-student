@@ -3,7 +3,7 @@ from typing import Optional, Union
 from pydantic import BaseModel, Field
 import re
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 
 from app.models.models import (
     ActivityType, RecurrenceType, SubjectDifficulty, HomeworkFrequency, DeadlineType,
@@ -39,6 +39,7 @@ class StudentUpdate(BaseModel):
     age: Optional[int] = None
     school: Optional[str] = None
     grade: Optional[str] = None
+    occupation: Optional[str] = Field(default=None, max_length=100)
     county: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None
@@ -56,6 +57,8 @@ class StudentOut(BaseModel):
     age: Optional[int]
     school: Optional[str]
     grade: Optional[str]
+    profile_type: Optional[str] = None
+    occupation: Optional[str] = None
     county: Optional[str]
     state: Optional[str]
     country: Optional[str]
@@ -298,22 +301,39 @@ class AuthConfigOut(BaseModel):
     consent_version: str
 
 
+ADULT_AGE = 18   # at this age and over, no parental consent is needed
+
+
 class OnboardingRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    age: Optional[int] = Field(default=None, ge=3, le=25)
+    age: int = Field(ge=5, le=100)
+    profile_type: str = Field(default="student", pattern="^(student|professional)$")
+    occupation: Optional[str] = Field(default=None, max_length=100)
     school: Optional[str] = Field(default=None, max_length=200)
     grade: Optional[str] = Field(default=None, max_length=20)
     county: Optional[str] = Field(default=None, max_length=100)
     state: Optional[str] = Field(default=None, max_length=100)
     country: Optional[str] = Field(default=None, max_length=100)
     timezone: str = "America/New_York"
-    parent_name: str = Field(min_length=1, max_length=200)
-    parent_email: str
+    # required only for under-18s
+    parent_name: Optional[str] = Field(default=None, max_length=200)
+    parent_email: Optional[str] = None
 
     @field_validator("parent_email")
     @classmethod
-    def _email(cls, v: str) -> str:
-        return _clean_email(v)
+    def _email(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_email(v) if v and v.strip() else None
+
+    @model_validator(mode="after")
+    def _check(self) -> "OnboardingRequest":
+        if self.profile_type == "professional" and not (self.occupation or "").strip():
+            raise ValueError("Please enter your occupation.")
+        if self.age < ADULT_AGE:
+            if not (self.parent_name or "").strip() or not self.parent_email:
+                raise ValueError("Under 18s need a parent or guardian's name and Gmail.")
+        else:
+            self.parent_name = self.parent_email = None
+        return self
 
 
 class ParentContactUpdate(BaseModel):
@@ -375,6 +395,9 @@ class AdminStudentOut(BaseModel):
     age: Optional[int]
     grade: Optional[str]
     school: Optional[str]
+    profile_type: Optional[str] = None
+    occupation: Optional[str] = None
+    consent_required: bool = True
     location: str
     status: Optional[StudentStatus]
     status_note: Optional[str]

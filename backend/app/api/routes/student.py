@@ -10,7 +10,7 @@ from app.schemas.schemas import StudentUpsert, StudentUpdate, StudentOut
 router = APIRouter(prefix="/student", tags=["student"])
 
 # Profile fields a student may edit themselves (status and parent contact are managed elsewhere)
-_PROFILE_FIELDS = {"name", "age", "school", "grade", "county", "state", "country", "timezone", "default_prompt"}
+_PROFILE_FIELDS = {"name", "age", "school", "grade", "occupation", "county", "state", "country", "timezone", "default_prompt"}
 
 
 @router.get("", response_model=StudentOut)

@@ -36,7 +36,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ mode, open, onClose }) => {
   ];
   const displayName = student?.name ?? me?.user.name ?? me?.user.email ?? "";
   const subtitle = mode === "admin" ? "Administrator" : mode === "parent" ? "Parent / guardian"
-    : [student?.grade, student?.school].filter(Boolean).join(" · ") || "Student";
+    : (student?.profile_type === "professional"
+        ? [student?.occupation, student?.school]
+        : [student?.grade, student?.school]).filter(Boolean).join(" · ") || "Student";
   const signOut = async () => { await authApi.logout(); setMe(null); };
 
   return (

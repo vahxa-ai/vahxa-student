@@ -4,6 +4,11 @@ export type RecurrenceType = "none" | "daily" | "weekly" | "monthly";
 export type StudentStatus = "awaiting_consent" | "awaiting_approval" | "approved" | "rejected" | "suspended";
 export type ConsentStatus = "pending" | "granted" | "revoked" | "superseded";
 
+export type ProfileType = "student" | "professional";
+
+/** At this age and over, no parental consent is needed. */
+export const ADULT_AGE = 18;
+
 export interface Student {
   id: number;
   status: StudentStatus | null;
@@ -14,6 +19,8 @@ export interface Student {
   age: number | null;
   school: string | null;
   grade: string | null;
+  profile_type: ProfileType | null;
+  occupation: string | null;
   county: string | null;
   state: string | null;
   country: string | null;
@@ -189,6 +196,9 @@ export interface AdminStudent {
   age: number | null;
   grade: string | null;
   school: string | null;
+  profile_type: ProfileType | null;
+  occupation: string | null;
+  consent_required: boolean;
   location: string;
   status: StudentStatus | null;
   status_note: string | null;

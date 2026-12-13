@@ -56,9 +56,10 @@ export const authApi = {
 };
 
 export interface SignupInput {
-  name: string; age?: number | null; school?: string | null; grade?: string | null;
+  name: string; age: number; profile_type: "student" | "professional"; occupation?: string | null;
+  school?: string | null; grade?: string | null;
   county?: string | null; state?: string | null; country?: string | null;
-  parent_name: string; parent_email: string;
+  parent_name?: string | null; parent_email?: string | null;
 }
 
 export const onboardingApi = {

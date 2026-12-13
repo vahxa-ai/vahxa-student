@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.models import User, Student, StudentStatus, ParentalConsent, ConsentStatus
-from app.schemas.schemas import MeOut, UserOut, StudentOut, ConsentSummary
+from app.schemas.schemas import MeOut, UserOut, StudentOut, ConsentSummary, ADULT_AGE
 from app.services.auth import is_admin_email
 
 
@@ -64,6 +64,11 @@ async def create_consent_request(student: Student, db: AsyncSession) -> str:
     ))
     await db.flush()
     return token
+
+
+def needs_parental_consent(student: Student) -> bool:
+    """Under-18s (or profiles with no age on file) need a parent's consent; adults don't."""
+    return student.age is None or student.age < ADULT_AGE
 
 
 def set_status(student: Student, status: StudentStatus, note: Optional[str] = None) -> None:

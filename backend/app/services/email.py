@@ -71,12 +71,13 @@ If you don't know {student_name} or didn't expect this, you can ignore this emai
     )
 
 
-async def notify_admins_pending(student_name: str, student_email: str) -> None:
+async def notify_admins_pending(student_name: str, student_email: str, adult: bool = False) -> None:
+    reason = "signed up (18 or older, no parental consent needed)" if adult else "has parental consent"
     for admin in settings.admin_email_set:
         await send_email(
             admin,
             f"Vahxa Student: {student_name} is waiting for approval",
-            f"""{student_name} ({student_email}) has parental consent and is waiting for approval.
+            f"""{student_name} ({student_email}) {reason} and is waiting for approval.
 
 Review sign-ups: {_link("/admin")}
 """,

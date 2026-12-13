@@ -89,6 +89,9 @@ class Student(Base):
     age: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     school: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     grade: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    # "student" or "professional" (NULL = student, for profiles made before this existed)
+    profile_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    occupation: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)   # professionals
     # Location — used to pick the curriculum standards (e.g. state standards, national board)
     county: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     state: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
