@@ -54,7 +54,7 @@ export const ProjectDownload: React.FC<{
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h4 className="flex items-center gap-1.5 text-xs font-semibold text-gray-600 uppercase tracking-wide">
-            <FolderDown size={13} className="text-indigo-500" /> Run it on your computer
+            <FolderDown size={13} className="text-indigo-500" /> Run it locally, on AWS or Google Cloud
           </h4>
           {project ? (
             <>
@@ -63,9 +63,10 @@ export const ProjectDownload: React.FC<{
             </>
           ) : (
             <p className="text-xs text-gray-500 mt-1 leading-relaxed">
-              Get the sample code as a ready-to-run project: unzip it into a folder and follow README.md. It covers
-              prerequisites, copy-paste commands for Windows and macOS/Linux, one-command run scripts, things to
-              experiment with, clean-up and troubleshooting.
+              Get the sample code as a ready-to-run project: unzip it into a folder and follow README.md. Run it
+              locally for free, then deploy the same project to AWS or Google Cloud by changing one setting. The
+              README covers prerequisites, sign-in, configuration, copy-paste commands for Windows and
+              macOS/Linux, verifying, experimenting, clean-up and troubleshooting for each.
             </p>
           )}
         </div>
@@ -93,7 +94,7 @@ export const ProjectDownload: React.FC<{
       {building && (
         <p className="flex items-center gap-2 text-xs text-gray-500 mt-3">
           <Loader2 size={12} className="animate-spin text-indigo-500" />
-          Packaging the samples with a README, run scripts and exercises, then reviewing it so it runs as written. This takes 2–3 minutes…
+          Building the project for local, AWS and Google Cloud, then reviewing it so it runs as written. This takes 4–8 minutes — you can keep studying in another tab…
         </p>
       )}
       {error && <p className="text-xs text-red-600 mt-3">{error}</p>}

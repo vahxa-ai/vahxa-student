@@ -3,6 +3,7 @@ AI plan generation and deadline reminders using the admin-selected model (Gemma 
 Falls back gracefully if Vertex AI credentials are not configured.
 """
 import asyncio
+import time as time_module
 import json
 import logging
 import re
@@ -1164,6 +1165,10 @@ Rules:
 # ─── Certifications: downloadable, runnable lab project ─────────────────────
 
 _PROJECT_ATTEMPTS = 2
+# Cloud Run ends a request after 900 s: later retries and steps are skipped once the build has run this long
+_PROJECT_RETRY_UNTIL = 240        # seconds since start: retry the local project only before this
+_CLOUD_START_UNTIL = 480          # add AWS/GCP targets only if started before this (retry before 360)
+_REVIEW_START_UNTIL = 600         # review only if started before this
 
 
 async def generate_unit_project(student: Student, subject: Subject, unit: CurriculumUnit, lab: dict) -> dict:
@@ -1208,15 +1213,21 @@ file content, exactly as it should be saved
 
 Requirements:
 - Keep the samples' substance (fix any bugs you notice) and organise them into a sensible folder structure.
-- Prefer running locally and for free: local emulators or containers (e.g. Docker, LocalStack, Azurite,
-  Kind/minikube, Terraform plan/validate, an in-memory or SQLite database) where they let the learner exercise
-  the concepts. When something truly needs a cloud account, say so clearly, keep it within free tier where
-  possible, and provide a clean-up script so nothing keeps costing money.
+- This step builds the LOCAL target. In a later step the same project gets AWS and Google Cloud targets that
+  are selected by configuration only, so design for that now:
+  * one setting CLOUD_PROVIDER=local|aws|gcp (in .env; local is the default);
+  * business logic is provider-neutral; anything that talks to a cloud service (storage, queue, database,
+    functions, secrets…) goes through a small module per provider, e.g. src/providers/local.py, chosen at
+    startup from CLOUD_PROVIDER — write only the local one now;
+  * every name, region and endpoint comes from configuration, never hard-coded.
+- Local must be free and need no cloud account: use emulators or containers (e.g. Docker, LocalStack,
+  Firebase/Pub/Sub/Datastore emulators, MinIO, Kind/minikube, an in-memory or SQLite database) or plain
+  in-process code where they let the learner exercise the concepts.
 - README.md (required, first) with these sections:
   1. What you will build — the scenario and the exam objectives it covers.
   2. Prerequisites — every tool with the minimum version, a download link, and a command to check it is
      installed (e.g. `python --version`). Mention accounts or credentials only if truly needed.
-  3. Quick start — exact copy-paste commands for Windows (PowerShell) AND macOS/Linux (bash), starting from
+  3. Quick start (local) — exact copy-paste commands for Windows (PowerShell) AND macOS/Linux (bash), starting from
      "open a terminal in the unzipped folder": create a virtual environment or install dependencies, configure
      settings (copy .env.example to .env and what to fill in), run, and the output they should expect to see.
   4. Project structure — one line per file explaining its role.
@@ -1227,17 +1238,24 @@ Requirements:
   8. Troubleshooting — the 3–5 most likely errors and their fixes.
   Also point to docs/ARCHITECTURE.md (diagram and components) and docs/EXERCISES.md (guided labs and exam
   tips); those two files are added automatically — do not write them.
-- One-command runners in the project ROOT (not a sub-folder): run.sh (bash, `set -euo pipefail`) and run.ps1
-  (PowerShell) that check the prerequisites, install dependencies, start/deploy everything the demo needs and
-  finish by exercising it end to end so the learner sees it work. Add cleanup.sh/cleanup.ps1 in the root when
-  anything is created that should be removed. The two scripts must do the same steps.
+- One-command runners in the project ROOT (not a sub-folder) that take the target as their first argument,
+  defaulting to local: run.sh (bash, `set -euo pipefail`; `./run.sh` or `./run.sh local`) and run.ps1
+  (PowerShell; `.\\run.ps1` or `.\\run.ps1 -Target local`). For local they check the prerequisites, install
+  dependencies, start everything the demo needs and finish by exercising it end to end so the learner sees it
+  work; for aws/gcp print "not set up yet" for now. cleanup.sh/cleanup.ps1 take the same argument. The bash
+  and PowerShell versions must do the same steps.
 - It must actually work when run exactly as the README says:
   * every command in the README and scripts refers to files that exist, at those exact paths;
+  * a .env.example documents every setting (with CLOUD_PROVIDER=local) and the scripts create .env from it
+    when it is missing;
   * the README describes only what the scripts and code really do — never a step that no file performs;
   * if code calls an API, queue, function or table, the scripts create or start it first;
-  * every library the code imports is in the dependency manifest;
+  * every library the code imports is in the dependency manifest, under its real registry name;
+  * scripts stop at the first failure: bash via `set -euo pipefail`; PowerShell via
+    `$ErrorActionPreference = "Stop"` AND `if ($LASTEXITCODE -ne 0) {{ exit 1 }}` after every native command
+    (pip, npm, docker, terraform, aws, gcloud…), because PowerShell does not stop on native-command failures;
   * dependencies install inside the project, never globally: Python uses a .venv in the project folder
-    (run.ps1: `python -m venv .venv` then `.venv\Scripts\python.exe -m pip ...`; run.sh: `python3 -m venv .venv`
+    (run.ps1: `python -m venv .venv` then `.venv\\Scripts\\python.exe -m pip ...`; run.sh: `python3 -m venv .venv`
     then `.venv/bin/python -m pip ...`), Node uses a local `npm install`, and clean-up removes them;
   * local emulators get dummy credentials and endpoints set explicitly (e.g. AWS_ACCESS_KEY_ID=test and
     --endpoint-url http://localhost:4566 for LocalStack), and scripts wait until a service is ready rather
@@ -1249,10 +1267,15 @@ Requirements:
 - Paths are relative, use forward slashes, letters/digits/._- only. At most 25 files.
 - Plain Markdown only: no LaTeX (write -> for arrows), no HTML."""
 
+    started = time_module.monotonic()
+    elapsed = lambda: time_module.monotonic() - started
     last_error: Exception = ValueError("no attempt made")
     best: Optional[dict] = None
     feedback = ""
     for attempt in range(_PROJECT_ATTEMPTS):
+        if attempt and elapsed() > _PROJECT_RETRY_UNTIL:
+            logger.warning("Project for %r: no time left to retry (%.0fs)", unit.title, elapsed())
+            break
         text = await _call_llm(prompt + feedback, max_tokens=16000)
         try:
             project = lab_project.parse_project_response(text)
@@ -1272,9 +1295,138 @@ Requirements:
                     + "\nMake every path in the README and scripts match a file you actually include.")
     if best is None:
         raise ValueError(f"project response unusable: {last_error}")
-    best = await _review_project(subject, unit, best)
+    if elapsed() < _CLOUD_START_UNTIL:
+        best = await _add_cloud_targets(student, subject, unit, best, retry_until=lambda: elapsed() < _CLOUD_START_UNTIL - 120)
+    else:
+        logger.warning("Project for %r: skipping AWS/GCP targets, out of time (%.0fs)", unit.title, elapsed())
+    best["problems"] = list(best.get("problems") or []) + await lab_project.check_dependencies(best, pin=False)
+    if elapsed() < _REVIEW_START_UNTIL:
+        best = await _review_project(subject, unit, best)
+    else:
+        logger.warning("Project for %r: skipping review, out of time (%.0fs)", unit.title, elapsed())
+    remaining = await lab_project.check_dependencies(best, pin=True)    # pin to installable current releases
+    if remaining:
+        logger.warning("Project for %r still has dependency problems: %s", unit.title, remaining)
     best.pop("problems", None)       # still usable: the README and samples are there even if a path is off
     return best
+
+
+_CLOUD_ATTEMPTS = 2
+
+
+async def _add_cloud_targets(student: Student, subject: Subject, unit: CurriculumUnit, project: dict,
+                             retry_until=lambda: True) -> dict:
+    """Second step: make the same project deployable to AWS and Google Cloud by configuration (CLOUD_PROVIDER),
+    with per-cloud config templates, infrastructure, run/clean-up targets and full README instructions.
+    If this step fails the local project is still returned."""
+    from app.services import lab_project
+
+    listing = lab_project.format_files(project)
+    if len(listing) > 120_000:
+        return project
+    prompt = f"""You are a senior cloud engineer. Below is a working practice project for the
+{_cert_name(subject)} certification (domain: {unit.title}). It runs locally today. Extend it so the learner
+can ALSO run the same project on AWS and on Google Cloud (GCP) by changing configuration only — no code edits.
+
+{_certification_context(student, subject)}
+
+PROJECT FILES
+{listing}
+
+Add or change these:
+1. Provider modules next to the local one (e.g. src/providers/aws.py and src/providers/gcp.py) implementing
+   the same interface with the official SDKs (boto3 / google-cloud-* for Python, @aws-sdk/* / @google-cloud/*
+   for Node, …), chosen by CLOUD_PROVIDER=local|aws|gcp. Add the SDKs to the dependency manifest, pinned.
+   Import only the selected provider's module (lazily, inside the factory), so a local run never needs a
+   cloud SDK to import. Use each cloud's closest managed equivalent of what runs locally, and the service this certification
+   expects where it is that cloud's own exam.
+2. Configuration templates in the root: .env.aws.example and .env.gcp.example, every setting commented with
+   what it is and where to find the value (AWS_REGION, AWS_PROFILE, GCP_PROJECT_ID, GCP_REGION, a short
+   unique NAME_PREFIX used in every resource name, …). Credentials come from the CLI sign-in (AWS profile /
+   gcloud Application Default Credentials) — never keys in files.
+3. Infrastructure as code in infra/aws/ and infra/gcp/ (Terraform >= 1.6 with pinned providers, local
+   state, variables fed from the .env values via TF_VAR_*; outputs for anything the app needs), least-
+   privilege IAM, resources tagged/labelled with the prefix. If Terraform cannot express a step, use the CLI
+   in the scripts instead.
+4. run.sh / run.ps1 accept aws and gcp: check the CLI and Terraform are installed; check sign-in
+   (`aws sts get-caller-identity`; `gcloud auth list` and `gcloud auth application-default print-access-token`);
+   load the matching .env.<cloud> settings (copy from the template and stop with instructions if values are
+   still placeholders); enable required GCP APIs (`gcloud services enable …`); terraform init/apply; run the
+   demo against the cloud with CLOUD_PROVIDER set; print what was created and how to look at it in the console.
+   cleanup.sh / cleanup.ps1 aws|gcp run terraform destroy (and remove anything created outside Terraform).
+   Keep the local target working exactly as before. bash and PowerShell versions do the same steps.
+5. README.cloud.md — do NOT return README.md (the server merges this file into it). It must contain exactly
+   these sections, as "## " headings in this order, written in full for a learner who has never used the
+   cloud before:
+   ## Choose where to run
+     A table of Local / AWS / Google Cloud: what you need, rough cost with free-tier notes, time to set up,
+     and the exact command on Windows and macOS/Linux.
+   ## Service mapping
+     A table: each concept/component -> local emulator -> AWS service -> GCP service, plus a note on the
+     differences the exam cares about.
+   ## Run on AWS
+     Numbered steps, each with exact commands for Windows PowerShell AND macOS/Linux bash:
+     1. Account and billing — sign up / use a sandbox, stay in free tier, create a budget alert (how).
+     2. Install and check the AWS CLI v2 and Terraform — download links and `aws --version`,
+        `terraform -version`.
+     3. Sign in — `aws configure` (access keys for a lab IAM user) or `aws configure sso` + `aws sso login`;
+        check with `aws sts get-caller-identity`.
+     4. Permissions — the IAM managed policies or actions the deploying identity needs.
+     5. Configure — copy .env.aws.example to .env.aws (both shells) and a table of every value: meaning,
+        example, where to find it.
+     6. Deploy and run — `./run.sh aws` / `.\\run.ps1 -Target aws`, what each stage does, the expected output.
+     7. Verify — what to open in the AWS console and what you should see; a CLI command to check.
+     8. Experiment on AWS — 2–3 things to try in the cloud.
+     9. Clean up — `./cleanup.sh aws` / `.\\cleanup.ps1 -Target aws`, then how to confirm nothing is left and
+        billing has stopped.
+     10. Troubleshooting — the most likely AWS errors (credentials, permissions, region, quotas) and fixes.
+   ## Run on Google Cloud
+     The same ten steps for GCP: project + billing + budget alert; install and check the gcloud CLI and
+     Terraform; `gcloud auth login`, `gcloud auth application-default login`,
+     `gcloud config set project <your-project-id>`; the IAM roles needed; the APIs the scripts enable;
+     .env.gcp values table; `./run.sh gcp` / `.\\run.ps1 -Target gcp`; verify in the console; experiment;
+     `./cleanup.sh gcp` / `.\\cleanup.ps1 -Target gcp` and confirming nothing is left (deleting the project
+     is the surest way); troubleshooting (APIs not enabled, ADC missing, billing, org policies).
+   ## Cloud files
+     One line per file you added for the cloud targets.
+6. Return ALL FOUR runner scripts in full — run.sh, run.ps1, cleanup.sh, cleanup.ps1 — each handling
+   local, aws and gcp.
+
+Rules: every command must work from the project root on Windows PowerShell 5.1 and bash; every path you
+mention must be a file you include; no real secrets, account ids or project ids — use placeholders like
+<your-project-id>; resource names include NAME_PREFIX so they never clash; free-tier-friendly sizes. At most
+40 files in the whole project. Plain Markdown, no LaTeX or HTML.
+
+Reply with ONLY the files you add or change, each complete (not a diff):
+<<<FILE relative/path>>>
+full content
+<<<END FILE>>>"""
+    for attempt in range(_CLOUD_ATTEMPTS):
+        if attempt and not retry_until():
+            logger.warning("Cloud targets for %r: no time left to retry", unit.title)
+            break
+        try:
+            text = await _call_llm(prompt, max_tokens=20000)
+        except (RuntimeError, OSError, AIUnavailableError) as e:
+            logger.warning("Cloud targets for %r failed: %s", unit.title, e)
+            return project
+        updates = [f for f in lab_project.parse_files(text) if f["path"].lower() != "readme.md"]
+        cloud_md = next((f for f in updates if f["path"] == lab_project.CLOUD_README), None)
+        content = cloud_md["content"].lower() if cloud_md else ""
+        if not cloud_md or "## run on aws" not in content or "## run on google cloud" not in content \
+                or len(content) < 2500:
+            logger.warning("Cloud targets for %r returned no usable README.cloud.md (attempt %d)",
+                           unit.title, attempt + 1)
+            continue
+        updates = [f for f in updates if f is not cloud_md]
+        readme = next(f for f in project["files"] if f["path"].lower() == "readme.md")
+        updates.append({"path": readme["path"],
+                        "content": lab_project.compose_readme(readme["content"], cloud_md["content"])})
+        extended = lab_project.merge_files(project, updates)
+        logger.info("Cloud targets for %r added/changed %s; reference problems: %s",
+                    unit.title, [f["path"] for f in updates], extended["problems"])
+        return extended
+    return project
 
 
 async def _review_project(subject: Subject, unit: CurriculumUnit, project: dict) -> dict:
@@ -1283,8 +1435,11 @@ async def _review_project(subject: Subject, unit: CurriculumUnit, project: dict)
     from app.services import lab_project
 
     listing = lab_project.format_files(project)
-    if len(listing) > 120_000:
+    if len(listing) > 160_000:
         return project
+    known = ""
+    if project.get("problems"):
+        known = "\nKNOWN PROBLEMS — fix these first:\n- " + "\n- ".join(project["problems"]) + "\n"
     prompt = f"""You are reviewing a practice project for the {_cert_name(subject)} certification (domain:
 {unit.title}) before a learner downloads it. They will unzip it, open a terminal in the folder and follow
 README.md exactly, on Windows (PowerShell) or macOS/Linux (bash). Find everything that would make that fail or
@@ -1298,12 +1453,23 @@ Check in particular:
 - Every prerequisite the code needs on the learner's computer (runtimes, drivers, CLIs, Docker) is listed in the
   README with a check command; every imported library is in the dependency manifest with a valid version.
 - Emulator credentials, keys and endpoints are the well-known, complete local-development values.
-- Dependencies are installed into a project-local .venv / node_modules, never globally.
+- Dependencies are installed into a project-local .venv / node_modules, never globally, under their real
+  registry names.
+- Scripts stop at the first failure: PowerShell checks `$LASTEXITCODE` after every native command.
+- The local target needs no cloud account. The aws and gcp targets: the README gives complete instructions
+  (account, CLI install, sign-in, IAM roles, config values, deploy, verify, clean up); the scripts check
+  sign-in, load .env.aws / .env.gcp, enable required GCP APIs, and terraform apply/destroy with variables that
+  match what the .tf files declare; provider modules use the right SDK calls; resource names use NAME_PREFIX;
+  clean-up removes every cloud resource that was created.
 - run.sh and run.ps1 do the same steps; both work from the project root; PowerShell syntax is valid for
   Windows PowerShell 5.1; bash scripts use `set -euo pipefail` and LF-only syntax.
-- The README's commands, file names and expected output match what the files really do.
+- The README's commands, file names and expected output match what the files really do — in particular every
+  cloud service the README says is created or tells the learner to check is really created by infra/aws,
+  infra/gcp or the scripts, and used by the provider modules (fix the README or add the resource).
+- Terraform files are valid HCL: every variable the scripts pass (TF_VAR_*) is declared, providers pinned.
 - No real secrets; clean-up removes everything that was created.
 
+{known}
 PROJECT FILES
 {listing}
 
@@ -1311,15 +1477,21 @@ Reply with ONLY the files that need changes, each complete (not a diff), in the 
 <<<FILE relative/path>>>
 full corrected content
 <<<END FILE>>>
-You may add a missing file the same way. If nothing needs to change, reply exactly: NO CHANGES"""
+You may add a missing file the same way. If you change README.md, return it COMPLETE: keep every section and
+all the detail, and only correct or add. If nothing needs to change, reply exactly: NO CHANGES"""
     try:
-        text = await _call_llm(prompt, max_tokens=16000)
+        text = await _call_llm(prompt, max_tokens=20000)
     except (RuntimeError, OSError, AIUnavailableError) as e:
         logger.warning("Project review for %r failed: %s", unit.title, e)
         return project
     if text.strip().upper().startswith("NO CHANGES"):
         return project
     updates = lab_project.parse_files(text)
+    old_readme = next((f for f in project["files"] if f["path"].lower() == "readme.md"), None)
+    for f in list(updates):
+        if old_readme and f["path"].lower() == "readme.md" and lab_project.readme_shrank(old_readme["content"], f["content"]):
+            logger.warning("Project review for %r shortened README.md; keeping the original README", unit.title)
+            updates.remove(f)
     if not updates:
         return project
     reviewed = lab_project.merge_files(project, updates)

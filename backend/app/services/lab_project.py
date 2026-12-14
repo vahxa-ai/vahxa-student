@@ -13,10 +13,12 @@ import zipfile
 from datetime import datetime
 from typing import Optional
 
-MAX_FILES = 40
+MAX_FILES = 50
 MAX_FILE_CHARS = 200_000
 MAX_TOTAL_CHARS = 1_500_000
 DOCS = ("docs/ARCHITECTURE.md", "docs/EXERCISES.md")
+CLOUD_README = "README.cloud.md"     # cloud sections from the AWS/GCP step, merged into README.md by the server
+TARGETS = ("aws", "gcp")
 
 _FILE_RE = re.compile(r"^<<<FILE[ \t]+(.+?)[ \t]*>>>[ \t]*\r?\n(.*?)\r?\n?<<<END FILE>>>", re.S | re.M)
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._\- ]+$")
@@ -102,6 +104,62 @@ def parse_files(text: str, limit: int = MAX_FILES) -> list[dict]:
     return files
 
 
+def script_problems(files: list[dict]) -> list[str]:
+    """The bash and PowerShell runners must offer the same targets."""
+    by_path = {f["path"]: f["content"].lower() for f in files}
+    problems = []
+    for name in ("run", "cleanup"):
+        sh, ps1 = by_path.get(f"{name}.sh"), by_path.get(f"{name}.ps1")
+        if sh is None and ps1 is None:
+            continue
+        if sh is None or ps1 is None:
+            problems.append(f"{name}.sh and {name}.ps1 must both exist in the project root")
+            continue
+        for target in TARGETS:
+            if re.search(rf"\b{target}\b", sh) and not re.search(rf"\b{target}\b", ps1):
+                problems.append(f"{name}.ps1 does not handle the {target} target that {name}.sh handles")
+            elif re.search(rf"\b{target}\b", ps1) and not re.search(rf"\b{target}\b", sh):
+                problems.append(f"{name}.sh does not handle the {target} target that {name}.ps1 handles")
+    return problems
+
+
+def project_problems(files: list[dict]) -> list[str]:
+    return missing_references(files) + script_problems(files)
+
+
+def _sections(markdown: str) -> tuple[str, list[tuple[str, str]]]:
+    """(text before the first '## ' heading, [(heading, section text including the heading)])."""
+    parts = re.split(r"(?m)^(?=## )", markdown)
+    head = parts[0] if parts and not parts[0].startswith("## ") else ""
+    sections = []
+    for part in parts[1 if head or (parts and not parts[0].startswith("## ")) else 0:]:
+        if part.startswith("## "):
+            sections.append((part.splitlines()[0][3:].strip(), part.rstrip() + "\n"))
+    return head, sections
+
+
+def _anchor(heading: str) -> str:
+    return re.sub(r"[^\w\- ]", "", heading.lower()).strip().replace(" ", "-")
+
+
+def compose_readme(local: str, cloud: str) -> str:
+    """README = title/intro, contents, 'Choose where to run', the local sections, then the cloud sections."""
+    head, local_sections = _sections(local)
+    _, cloud_sections = _sections(cloud)
+    choose = [s for s in cloud_sections if "choose" in s[0].lower()]
+    rest = [s for s in cloud_sections if s not in choose]
+    ordered = choose + local_sections + rest
+    contents = "## Contents\n\n" + "\n".join(f"- [{h}](#{_anchor(h)})" for h, _ in ordered) + "\n"
+    return "\n".join([head.rstrip() + "\n", contents] + [text for _, text in ordered])
+
+
+def readme_shrank(old: str, new: str) -> bool:
+    """True if a rewritten README lost a section or a large part of its text."""
+    old_headings = {h.lower() for h, _ in _sections(old)[1]}
+    new_headings = {h.lower() for h, _ in _sections(new)[1]}
+    return bool(old_headings - new_headings) or len(new) < 0.85 * len(old)
+
+
 def merge_files(project: dict, updates: list[dict]) -> dict:
     """A copy of the project with updated files replaced and new ones added (README stays first)."""
     by_path = {f["path"]: f for f in project["files"]}
@@ -110,7 +168,7 @@ def merge_files(project: dict, updates: list[dict]) -> dict:
             by_path[f["path"]] = f
     merged = sorted(by_path.values(), key=lambda f: (f["path"].lower() != "readme.md", f["path"].count("/"), f["path"].lower()))
     out = {**project, "files": merged}
-    out["problems"] = missing_references(merged)
+    out["problems"] = project_problems(merged)
     return out
 
 
@@ -145,7 +203,7 @@ def parse_project_response(text: str) -> dict:
         "title": title or "Lab project",
         "summary": str(manifest.get("summary") or "").strip()[:1000],
         "files": files,
-        "problems": missing_references(files),
+        "problems": project_problems(files),
     }
 
 
@@ -222,3 +280,111 @@ def summary(project_json: Optional[str]) -> Optional[dict]:
     p = json.loads(project_json)
     return {"name": p["name"], "title": p["title"], "summary": p.get("summary", ""),
             "files": [{"path": f["path"], "size": len(f["content"].encode("utf-8"))} for f in p["files"]]}
+
+
+# ─── Dependency check against the package registries ─────────────────────────
+# Models invent package names and pin versions that have no wheels for current runtimes. Every Python and
+# Node dependency is looked up: unknown packages are reported (the review fixes them) and known ones are
+# pinned to the current release, which is published and installable today.
+
+_REQ_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._\-]*)(\[[^\]]*\])?\s*(?:(==|>=|~=|<=|>|<|!=)\s*([^\s;#,]+))?(.*)$")
+_REGISTRY_TIMEOUT = 10
+
+
+_RELEASE_RE = re.compile(r"^\d+(?:\.\d+)*$")
+
+
+def _release_key(v: str) -> tuple:
+    return tuple(int(x) for x in v.split("."))
+
+
+def _major_of(spec: Optional[str]) -> Optional[int]:
+    m = re.search(r"\d+", spec or "")
+    return int(m.group()) if m else None
+
+
+def _pick(info: tuple[str, list[str]], wanted: Optional[str]) -> Optional[str]:
+    """Newest final release in the same major version as the requested one (newest overall if none was
+    requested or that major has no release); avoids breaking API changes from a major upgrade."""
+    latest, versions = info
+    releases = sorted((v for v in versions if _RELEASE_RE.match(v)), key=_release_key)
+    major = _major_of(wanted)
+    same = [v for v in releases if major is not None and _release_key(v)[0] == major]
+    return (same or releases or [latest])[-1]
+
+
+async def _latest_versions(kind: str, names: set[str]) -> dict:
+    """name -> (latest version, [all versions]), or None if the registry says it does not exist. Names that
+    could not be checked (network errors) are left out."""
+    import asyncio
+    import httpx
+
+    async def one(client, name):
+        url = f"https://pypi.org/pypi/{name}/json" if kind == "pypi" else f"https://registry.npmjs.org/{name}"
+        try:
+            r = await client.get(url)
+        except httpx.HTTPError:
+            return name, ...
+        if r.status_code == 404:
+            return name, None
+        if r.is_error:
+            return name, ...
+        data = r.json()
+        if kind == "pypi":
+            return name, (data.get("info", {}).get("version"), list(data.get("releases", {})))
+        return name, (data.get("dist-tags", {}).get("latest"), list(data.get("versions", {})))
+
+    async with httpx.AsyncClient(timeout=_REGISTRY_TIMEOUT, follow_redirects=True,
+                                 headers={"User-Agent": "lab-project-builder"}) as client:
+        results = await asyncio.gather(*(one(client, n) for n in sorted(names)))
+    return {n: v for n, v in results if v is not ...}
+
+
+def _requirement_names(content: str) -> list[tuple[int, re.Match]]:
+    out = []
+    for i, line in enumerate(content.splitlines()):
+        s = line.strip()
+        if not s or s.startswith(("#", "-", "git+", "http:", "https:", "./", "../")):
+            continue
+        m = _REQ_RE.match(s)
+        if m:
+            out.append((i, m))
+    return out
+
+
+async def check_dependencies(project: dict, pin: bool) -> list[str]:
+    """Report dependencies that do not exist; with pin=True, also pin the rest to their current release
+    (in place). Network failures are ignored: the project is still usable."""
+    problems = []
+    for f in project["files"]:
+        name = posixpath.basename(f["path"]).lower()
+        try:
+            if name == "requirements.txt" or (name.startswith("requirements") and name.endswith(".txt")):
+                entries = _requirement_names(f["content"])
+                latest = await _latest_versions("pypi", {m.group(1).lower() for _, m in entries})
+                lines = f["content"].splitlines()
+                for i, m in entries:
+                    pkg = m.group(1).lower()
+                    if pkg in latest and latest[pkg] is None:
+                        problems.append(f"{f['path']}: package '{m.group(1)}' does not exist on PyPI — use the real package name")
+                    elif pin and latest.get(pkg):
+                        version = _pick(latest[pkg], m.group(4))
+                        lines[i] = f"{m.group(1)}{m.group(2) or ''}=={version}" + (m.group(5) or "").rstrip()
+                if pin:
+                    f["content"] = "\n".join(lines).rstrip() + "\n"
+            elif name == "package.json":
+                data = json.loads(f["content"])
+                deps = {k: v for sec in ("dependencies", "devDependencies") for k, v in (data.get(sec) or {}).items()
+                        if isinstance(v, str) and not v.startswith(("file:", "link:", "workspace:", "git", "http"))}
+                latest = await _latest_versions("npm", set(deps))
+                for sec in ("dependencies", "devDependencies"):
+                    for pkg in list((data.get(sec) or {})):
+                        if pkg in latest and latest[pkg] is None:
+                            problems.append(f"{f['path']}: package '{pkg}' does not exist on npm — use the real package name")
+                        elif pin and latest.get(pkg) and pkg in deps:
+                            data[sec][pkg] = _pick(latest[pkg], deps[pkg])
+                if pin:
+                    f["content"] = json.dumps(data, indent=2) + "\n"
+        except (ValueError, KeyError, TypeError) as e:     # malformed manifest: leave it for the review
+            problems.append(f"{f['path']} could not be read: {e}")
+    return problems
