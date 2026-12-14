@@ -4,6 +4,7 @@ Falls back gracefully if Vertex AI credentials are not configured.
 """
 import asyncio
 import json
+import logging
 import re
 from datetime import date, datetime, time, timedelta
 from typing import Optional
@@ -13,6 +14,8 @@ import httpx
 from app.core.config import settings
 from app.services import gcp
 from app.models.models import Student, Activity, Subject, CurriculumUnit
+
+logger = logging.getLogger(__name__)
 
 
 def _format_time(t: Optional[time]) -> str:
@@ -415,7 +418,7 @@ def _parse_json(text: str) -> dict:
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         raise ValueError("model response contained no JSON object")
-    return json.loads(text[start:end + 1])
+    return json.loads(text[start:end + 1], strict=False)   # strict=False: allow raw newlines inside strings
 
 
 _MAX_SPEC_OUTLINE_CHARS = 80_000    # spec text sent when laying out a certification's domains
@@ -1038,12 +1041,17 @@ Rules:
 
 
 # ─── Certifications: architecture, implementations and hands-on labs ──────────
+#
+# Diagrams and code are returned as fenced blocks after the JSON, not inside it: Mermaid labels and code
+# (often JSON or quoted strings themselves) were regularly breaking the JSON when embedded as strings.
 
-_MERMAID_FENCE = re.compile(r"^\s*```(?:mermaid)?\s*|\s*```\s*$")
+_FENCE_RE = re.compile(r"```([^\n`]*)\n(.*?)\n?```", re.S)
+_IMPL_ID_RE = re.compile(r"\bimpl-(\d+)\b")
+_LAB_ATTEMPTS = 2
 
 
 def _clean_mermaid(source: str) -> str:
-    source = _MERMAID_FENCE.sub("", str(source or "")).strip()
+    source = str(source or "").strip()
     lines = source.splitlines()
     if not lines or not re.match(r"^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram)\b", lines[0].strip()):
         return ""
@@ -1052,6 +1060,56 @@ def _clean_mermaid(source: str) -> str:
 
 def _text(value, limit: int = 4000) -> str:
     return str(value or "").strip()[:limit]
+
+
+def _parse_lab_response(text: str) -> dict:
+    fences = _FENCE_RE.findall(text)
+    json_block = next((body for info, body in fences if info.strip().lower().startswith("json")), None)
+    data = _parse_json(json_block if json_block is not None else text.split("```mermaid")[0])
+    mermaid = next((body for info, body in fences if info.strip().lower() == "mermaid"), "")
+    code_by_id = {}
+    for info, body in fences:
+        m = _IMPL_ID_RE.search(info)
+        if m:
+            code_by_id[f"impl-{m.group(1)}"] = (info.split()[0] if info.split() else "", body.strip("\n"))
+
+    arch = data.get("architecture") if isinstance(data.get("architecture"), dict) else {}
+    architecture = {
+        "title": _text(arch.get("title"), 200),
+        "description": _text(arch.get("description")),
+        "mermaid": _clean_mermaid(mermaid),
+        "components": [
+            {"name": _text(c.get("name"), 200), "role": _text(c.get("role"), 1000)}
+            for c in arch.get("components", []) if isinstance(c, dict) and c.get("name")
+        ],
+    }
+    implementations = []
+    for n, impl in enumerate(i for i in data.get("implementations", []) if isinstance(i, dict)):
+        impl_id = _text(impl.get("id"), 20) or f"impl-{n + 1}"
+        fence_lang, code = code_by_id.get(impl_id, ("", ""))
+        code = code or _text(impl.get("code"), 20000)        # in case the model inlined it anyway
+        if not (_text(impl.get("title")) and code.strip()):
+            continue
+        implementations.append({
+            "title": _text(impl.get("title"), 200), "description": _text(impl.get("description"), 1000),
+            "language": (_text(impl.get("language"), 30) or fence_lang).lower(), "code": code[:20000],
+            "walkthrough": _text(impl.get("walkthrough")),
+        })
+    labs = [
+        {"title": _text(l.get("title"), 200), "goal": _text(l.get("goal"), 1000),
+         "steps": [_text(s, 2000) for s in l.get("steps", []) if _text(s)],
+         "verify": _text(l.get("verify"), 2000)}
+        for l in data.get("labs", []) if isinstance(l, dict) and _text(l.get("title"))
+    ]
+    tips = [_text(t, 1000) for t in data.get("exam_tips", []) if _text(t)]
+    if not (architecture["description"] or implementations or labs):
+        raise ValueError("model returned no lab content")
+    return {
+        "architecture": architecture if (architecture["description"] or architecture["mermaid"]) else None,
+        "implementations": implementations,
+        "labs": labs,
+        "exam_tips": tips,
+    }
 
 
 async def generate_unit_lab(
@@ -1078,20 +1136,22 @@ Overview: {unit.overview or "—"}
 
 {_spec_excerpt(subject, unit)}
 
-Return ONLY a JSON object, no markdown outside the JSON strings, in exactly this shape:
+Reply in EXACTLY this layout: first one ```json block, then one ```mermaid block, then one code block per
+implementation. Nothing else.
+
+```json
 {{
   "architecture": {{
     "title": "name of a realistic reference architecture that exercises this domain",
     "description": "120–200 words: the scenario, how requests/data flow, and the design decisions and trade-offs the exam tests",
-    "mermaid": "a Mermaid flowchart of that architecture (see rules)",
     "components": [{{"name": "component / service", "role": "what it does here and why it was chosen"}}]
   }},
   "implementations": [
     {{
+      "id": "impl-1",
       "title": "what this sample builds",
       "description": "1–2 sentences: the objective(s) it demonstrates",
       "language": "e.g. python, bash, terraform, yaml, json, sql, powershell, java",
-      "code": "complete, working, commented code or configuration",
       "walkthrough": "how it works, how to run it, and what to change for production"
     }}
   ],
@@ -1105,48 +1165,39 @@ Return ONLY a JSON object, no markdown outside the JSON strings, in exactly this
   ],
   "exam_tips": ["how this domain is examined: keywords in scenarios, common traps, how to pick between similar options"]
 }}
+```
+
+```mermaid
+flowchart LR
+  A["Example label"] --> B["Another component"]
+```
+
+```python impl-1
+# the complete code for implementation impl-1 (use its real language after the ```)
+```
+
 Rules:
-- Mermaid: start with "flowchart LR" (or "flowchart TD"). Node ids are short alphanumeric words; put every label
-  in double quotes, e.g. A["Load balancer"] --> B["App servers (Auto Scaling)"]. Use subgraph ... end for
-  networks/tiers. No HTML, no styling directives, no semicolons. Escape newlines in the JSON string as \\n.
-- 2–3 implementations, using the tools and languages this certification actually uses (official SDKs, CLI,
-  infrastructure-as-code, config files or queries). Code must be correct and runnable; no placeholders except
-  clearly marked values like <your-bucket-name>. Never include real secrets.
+- The JSON holds NO code and NO diagram — those go only in their own blocks below it. Inside JSON strings,
+  escape double quotes as \" and write newlines as \n.
+- Mermaid: a flowchart of the reference architecture, starting "flowchart LR" or "flowchart TD". Node ids are
+  short alphanumeric words; put every label in double quotes, e.g. LB["Load balancer"] --> APP["App servers"].
+  Use subgraph ... end for networks/tiers. No HTML, no styling directives, no semicolons.
+- 2–3 implementations, each with a matching code block whose first line is ```<language> <id> (e.g.
+  ```terraform impl-2). Use the tools and languages this certification actually uses (official SDKs, CLI,
+  infrastructure-as-code, config files or queries). Code must be correct, complete, commented and runnable; no
+  placeholders except clearly marked values like <your-bucket-name>. Never include real secrets.
 - 2–3 labs that build on each other, 5–10 steps each; prefer free-tier / local / sandbox options and include a
   clean-up step when resources cost money.
 - 5–8 exam tips.
 - Cover the domain's objectives; be accurate and current."""
 
-    data = _parse_json(await _call_llm(prompt, max_tokens=8000))
-    arch = data.get("architecture") if isinstance(data.get("architecture"), dict) else {}
-    architecture = {
-        "title": _text(arch.get("title"), 200),
-        "description": _text(arch.get("description")),
-        "mermaid": _clean_mermaid(arch.get("mermaid")),
-        "components": [
-            {"name": _text(c.get("name"), 200), "role": _text(c.get("role"), 1000)}
-            for c in arch.get("components", []) if isinstance(c, dict) and c.get("name")
-        ],
-    }
-    implementations = [
-        {"title": _text(i.get("title"), 200), "description": _text(i.get("description"), 1000),
-         "language": _text(i.get("language"), 30).lower(), "code": _text(i.get("code"), 20000),
-         "walkthrough": _text(i.get("walkthrough"))}
-        for i in data.get("implementations", [])
-        if isinstance(i, dict) and _text(i.get("title")) and _text(i.get("code"))
-    ]
-    labs = [
-        {"title": _text(l.get("title"), 200), "goal": _text(l.get("goal"), 1000),
-         "steps": [_text(s, 2000) for s in l.get("steps", []) if _text(s)],
-         "verify": _text(l.get("verify"), 2000)}
-        for l in data.get("labs", []) if isinstance(l, dict) and _text(l.get("title"))
-    ]
-    tips = [_text(t, 1000) for t in data.get("exam_tips", []) if _text(t)]
-    if not (architecture["description"] or implementations or labs):
-        raise ValueError("model returned no lab content")
-    return {
-        "architecture": architecture if (architecture["description"] or architecture["mermaid"]) else None,
-        "implementations": implementations,
-        "labs": labs,
-        "exam_tips": tips,
-    }
+    last_error: Exception = ValueError("no attempt made")
+    for attempt in range(_LAB_ATTEMPTS):
+        text = await _call_llm(prompt, max_tokens=8000)
+        try:
+            return _parse_lab_response(text)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            last_error = e
+            logger.warning("Lab response for %r unusable (attempt %d): %s: %s",
+                           unit.title, attempt + 1, type(e).__name__, e)
+    raise ValueError(f"lab response unusable: {last_error}")
