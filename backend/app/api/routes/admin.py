@@ -1,4 +1,4 @@
-"""Admin: review sign-ups and approve, reject, suspend or reinstate students."""
+"""Admin: review sign-ups (approve, reject, suspend, reinstate) and choose the AI model."""
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,8 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_admin
 from app.db.database import get_db
 from app.models.models import User, Student, StudentStatus, ConsentStatus
-from app.schemas.schemas import AdminStudentOut, AdminConsentOut, AdminActionRequest
-from app.services import email as email_service
+from app.schemas.schemas import (
+    AdminStudentOut, AdminConsentOut, AdminActionRequest,
+    AIModelOptionOut, AIModelSettingsOut, AIModelUpdate, AIModelTestRequest, AIModelTestOut,
+)
+from app.services import email as email_service, llm
 from app.services.accounts import latest_consent, needs_parental_consent, set_status
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(get_admin)])
@@ -75,3 +78,39 @@ async def change_status(student_id: int, action: str, payload: AdminActionReques
     if user and target in (StudentStatus.approved, StudentStatus.rejected, StudentStatus.suspended):
         await email_service.notify_student_status(user.email, student.name, target.value, payload.note)
     return await _student_out(student, user, db)
+
+
+# ─── AI model ────────────────────────────────────────────────────────────────
+
+async def _ai_settings_out() -> AIModelSettingsOut:
+    choice = await llm.active()
+    options = []
+    for opt in llm.options():
+        reason = llm.unavailable_reason(opt)
+        options.append(AIModelOptionOut(id=opt.id, label=opt.label, provider=opt.provider, model=opt.model,
+                                        description=opt.description, available=reason is None,
+                                        unavailable_reason=reason))
+    return AIModelSettingsOut(active=choice.option.id, effort=choice.effort, efforts=list(llm.EFFORTS),
+                              updated_at=choice.updated_at, updated_by=choice.updated_by, options=options)
+
+
+@router.get("/ai-model", response_model=AIModelSettingsOut)
+async def get_ai_model():
+    return await _ai_settings_out()
+
+
+@router.put("/ai-model", response_model=AIModelSettingsOut)
+async def set_ai_model(payload: AIModelUpdate, admin: User = Depends(get_admin)):
+    opt = llm.option(payload.model_id)
+    if opt is None:
+        raise HTTPException(status_code=400, detail="Unknown model.")
+    reason = llm.unavailable_reason(opt)
+    if reason:
+        raise HTTPException(status_code=400, detail=f"{opt.label} is not available: {reason}")
+    await llm.set_active(opt.id, payload.effort, admin.email)
+    return await _ai_settings_out()
+
+
+@router.post("/ai-model/test", response_model=AIModelTestOut)
+async def test_ai_model(payload: AIModelTestRequest):
+    return AIModelTestOut(**await llm.test(payload.model_id, payload.effort))

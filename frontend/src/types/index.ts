@@ -502,3 +502,32 @@ export interface Recommendations {
   removed_by_check: number;
   generated_at: string;
 }
+
+export type AIProvider = "gemma" | "claude-vertex" | "claude-api";
+export type AIEffort = "low" | "medium" | "high";
+
+export interface AIModelOption {
+  id: string;
+  label: string;
+  provider: AIProvider;
+  model: string;
+  description: string;
+  available: boolean;
+  unavailable_reason: string | null;
+}
+
+export interface AIModelSettings {
+  active: string;
+  effort: AIEffort;
+  efforts: AIEffort[];
+  updated_at: string | null;
+  updated_by: string | null;
+  options: AIModelOption[];
+}
+
+export interface AIModelTestResult {
+  ok: boolean;
+  latency_ms: number | null;
+  reply: string | null;
+  error: string | null;
+}

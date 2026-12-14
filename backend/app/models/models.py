@@ -372,3 +372,13 @@ class CollegeRecommendation(Base):
     student_id: Mapped[int] = mapped_column(ForeignKey("student.id"), unique=True, nullable=False, index=True)
     content_json: Mapped[str] = mapped_column(Text, nullable=False)
     generated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class AppSetting(Base):
+    """Admin-controlled app-wide settings (e.g. the active AI model), one row per key."""
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_by: Mapped[Optional[str]] = mapped_column(String(320), nullable=True)

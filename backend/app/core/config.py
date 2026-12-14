@@ -13,6 +13,13 @@ class Settings(BaseSettings):
     vertex_project_id: str = ""   # empty = project from ADC / gcloud config
     vertex_location: str = "global"
     vertex_model: str = "google/gemma-4-26b-a4b-it-maas"
+    # Model used until an admin picks one on the Admin page: "gemma", "vertex:<claude-model>"
+    # or "anthropic:<claude-model>" (see app/services/llm.py)
+    default_ai_model: str = "gemma"
+    # Claude on Vertex AI: "global" (recommended) or a multi-region such as "us"
+    claude_vertex_region: str = "global"
+    # Claude through the Anthropic API (Secret Manager in production); empty = that option is unavailable
+    anthropic_api_key: str = ""
     # Optional service-account key file (relative paths resolve from backend/); empty = ADC
     google_credentials_file: str = ""
 

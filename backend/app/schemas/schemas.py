@@ -804,3 +804,41 @@ class RecommendationsOut(BaseModel):
     next_steps: list[str] = []
     removed_by_check: int = 0                # recommendations dropped by the fact-check
     generated_at: datetime
+
+
+# ─── Admin: AI model ─────────────────────────────────────────────────────────
+
+class AIModelOptionOut(BaseModel):
+    id: str
+    label: str
+    provider: str                 # gemma | claude-vertex | claude-api
+    model: str
+    description: str
+    available: bool
+    unavailable_reason: Optional[str] = None
+
+
+class AIModelSettingsOut(BaseModel):
+    active: str
+    effort: str                   # low | medium | high (Claude only)
+    efforts: list[str]
+    updated_at: Optional[datetime] = None
+    updated_by: Optional[str] = None
+    options: list[AIModelOptionOut]
+
+
+class AIModelUpdate(BaseModel):
+    model_id: str = Field(..., max_length=100)
+    effort: str = Field("medium", pattern=r"^(low|medium|high)$")
+
+
+class AIModelTestRequest(BaseModel):
+    model_id: str = Field(..., max_length=100)
+    effort: str = Field("low", pattern=r"^(low|medium|high)$")
+
+
+class AIModelTestOut(BaseModel):
+    ok: bool
+    latency_ms: Optional[int] = None
+    reply: Optional[str] = None
+    error: Optional[str] = None

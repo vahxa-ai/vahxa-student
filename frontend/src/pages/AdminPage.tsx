@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { format } from "date-fns";
-import { BookOpen, Loader2, RefreshCw, ShieldCheck, ShieldAlert, Users } from "lucide-react";
+import { BookOpen, CheckCircle2, Cpu, Loader2, RefreshCw, ShieldCheck, ShieldAlert, Users, XCircle, Zap } from "lucide-react";
 import { adminApi, collegeApi, apiErrorMessage, type AdminAction } from "../services/api";
-import type { AdminStudent, AdmissionsGuide, StudentStatus } from "../types";
+import type {
+  AdminStudent, AdmissionsGuide, AIEffort, AIModelSettings, AIModelTestResult, AIProvider, StudentStatus,
+} from "../types";
 
 const TABS: { key: StudentStatus | "all"; label: string }[] = [
   { key: "awaiting_approval", label: "Awaiting approval" },
@@ -102,6 +104,149 @@ const StudentCard: React.FC<{ s: AdminStudent; onChange: (s: AdminStudent) => vo
   );
 };
 
+const PROVIDER_GROUPS: { provider: AIProvider; title: string; note: string }[] = [
+  { provider: "gemma", title: "Gemma", note: "Runs in your Google Cloud project." },
+  { provider: "claude-vertex", title: "Claude on Vertex AI", note: "Uses your Google Cloud project; needs Claude quota enabled there." },
+  { provider: "claude-api", title: "Claude via Anthropic API", note: "Needs an Anthropic API key on the server." },
+];
+
+const EFFORT_HELP: Record<AIEffort, string> = {
+  low: "Fastest and cheapest",
+  medium: "Balanced (recommended)",
+  high: "Most thorough, slowest",
+};
+
+/** Which model powers every AI feature (plans, curricula, notes, quizzes, tests, labs, college prep). */
+const AIModelAdmin: React.FC = () => {
+  const [data, setData] = useState<AIModelSettings | null>(null);
+  const [selected, setSelected] = useState<string>("");
+  const [effort, setEffort] = useState<AIEffort>("medium");
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [tests, setTests] = useState<Record<string, AIModelTestResult>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const apply = (d: AIModelSettings) => { setData(d); setSelected(d.active); setEffort(d.effort); };
+  useEffect(() => { adminApi.aiModel().then(apply).catch((err) => setError(apiErrorMessage(err))); }, []);
+
+  const current = data?.options.find((o) => o.id === selected);
+  const isClaude = current ? current.provider !== "gemma" : false;
+  const dirty = !!data && (selected !== data.active || effort !== data.effort);
+
+  const save = async () => {
+    if (!current) return;
+    if (!window.confirm(`Switch every AI feature to ${current.label}?`)) return;
+    setSaving(true); setError(null); setSaved(false);
+    try { apply(await adminApi.setAiModel(selected, effort)); setSaved(true); }
+    catch (err) { setError(apiErrorMessage(err)); }
+    finally { setSaving(false); }
+  };
+
+  const test = async (id: string) => {
+    setTesting(id);
+    try {
+      const r = await adminApi.testAiModel(id, effort);
+      setTests((t) => ({ ...t, [id]: r }));
+    } catch (err) {
+      setTests((t) => ({ ...t, [id]: { ok: false, latency_ms: null, reply: null, error: apiErrorMessage(err) } }));
+    } finally {
+      setTesting(null);
+    }
+  };
+
+  return (
+    <section className="mt-10">
+      <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2"><Cpu size={18} className="text-indigo-500" /> AI model</h2>
+      <p className="text-gray-500 text-sm mt-1 mb-3">
+        Used by every AI feature: study plans, curricula, notes, quizzes, sample tests, certification labs and college prep.
+        Content already generated is kept; new content uses the model chosen here.
+      </p>
+      {error && <p className="text-sm text-red-600 mb-3">{error}</p>}
+      {!data ? (
+        <p className="text-sm text-gray-400 flex items-center gap-2"><Loader2 size={14} className="animate-spin" /> Loading…</p>
+      ) : (
+        <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5 space-y-5">
+          {PROVIDER_GROUPS.map((g) => {
+            const opts = data.options.filter((o) => o.provider === g.provider);
+            if (!opts.length) return null;
+            return (
+              <div key={g.provider}>
+                <p className="text-sm font-semibold text-gray-700">{g.title}</p>
+                <p className="text-xs text-gray-400 mb-2">{g.note}</p>
+                <div className="space-y-2">
+                  {opts.map((o) => {
+                    const t = tests[o.id];
+                    return (
+                      <label key={o.id}
+                        className={`flex items-start gap-3 rounded-lg border px-3 py-2.5 ${
+                          selected === o.id ? "border-indigo-400 bg-indigo-50/50" : "border-gray-200"} ${
+                          o.available ? "cursor-pointer" : "opacity-60"}`}>
+                        <input type="radio" name="ai-model" className="mt-1" checked={selected === o.id}
+                          disabled={!o.available} onChange={() => { setSelected(o.id); setSaved(false); }} />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-sm font-medium text-gray-800">
+                            {o.label}
+                            {data.active === o.id && (
+                              <span className="ml-2 text-[11px] font-medium bg-emerald-100 text-emerald-700 rounded-full px-2 py-0.5">In use</span>
+                            )}
+                          </p>
+                          <p className="text-xs text-gray-500">{o.description}</p>
+                          {!o.available && o.unavailable_reason && <p className="text-xs text-amber-600 mt-0.5">{o.unavailable_reason}</p>}
+                          {t && (
+                            <p className={`text-xs mt-1 flex items-start gap-1 ${t.ok ? "text-emerald-600" : "text-red-600"}`}>
+                              {t.ok ? <CheckCircle2 size={12} className="mt-0.5 shrink-0" /> : <XCircle size={12} className="mt-0.5 shrink-0" />}
+                              <span className="break-words">
+                                {t.ok ? `Working — replied in ${((t.latency_ms ?? 0) / 1000).toFixed(1)}s` : t.error}
+                              </span>
+                            </p>
+                          )}
+                        </div>
+                        {o.available && (
+                          <button type="button" onClick={(e) => { e.preventDefault(); test(o.id); }} disabled={testing !== null}
+                            className="shrink-0 inline-flex items-center gap-1 text-xs font-medium border border-gray-200 text-gray-600 rounded-lg px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50">
+                            {testing === o.id ? <Loader2 size={12} className="animate-spin" /> : <Zap size={12} />} Test
+                          </button>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+
+          <div className={isClaude ? "" : "opacity-50"}>
+            <p className="text-sm font-semibold text-gray-700">Thinking effort <span className="font-normal text-xs text-gray-400">(Claude only)</span></p>
+            <div className="flex flex-wrap gap-1.5 mt-2">
+              {data.efforts.map((e) => (
+                <button key={e} type="button" disabled={!isClaude} onClick={() => { setEffort(e); setSaved(false); }} title={EFFORT_HELP[e]}
+                  className={`text-xs font-medium rounded-full px-3 py-1.5 border capitalize ${
+                    effort === e ? "bg-indigo-600 text-white border-transparent" : "bg-white text-gray-600 border-gray-200 hover:border-indigo-300"}`}>
+                  {e}
+                </button>
+              ))}
+              <span className="text-xs text-gray-400 self-center ml-1">{EFFORT_HELP[effort]}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-1 border-t border-gray-100">
+            <button onClick={save} disabled={!dirty || saving || !current?.available}
+              className="mt-3 inline-flex items-center gap-1.5 text-sm font-medium bg-indigo-600 text-white rounded-lg px-4 py-2 hover:bg-indigo-700 disabled:opacity-50">
+              {saving && <Loader2 size={14} className="animate-spin" />} Save
+            </button>
+            <p className="mt-3 text-xs text-gray-400">
+              {saved ? "Saved — all servers switch within about 30 seconds." :
+                data.updated_at ? `Last changed ${fmt(data.updated_at)}${data.updated_by ? ` by ${data.updated_by}` : ""}` :
+                "Using the default model."}
+            </p>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+};
+
 /** Shared admissions guides (one per country) — admins can regenerate one, e.g. after a process change. */
 const GuidesAdmin: React.FC = () => {
   const [guides, setGuides] = useState<AdmissionsGuide[] | null>(null);
@@ -189,6 +334,7 @@ export const AdminPage: React.FC = () => {
         <div className="space-y-3">{students.map((s) => <StudentCard key={s.id} s={s} onChange={onChange} />)}</div>
       )}
       <GuidesAdmin />
+      <AIModelAdmin />
     </div>
   );
 };

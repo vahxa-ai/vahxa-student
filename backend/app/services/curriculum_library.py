@@ -16,7 +16,7 @@ from typing import Optional
 
 from app.core.config import settings
 from app.models.models import Student, Subject
-from app.services import gcp
+from app.services import gcp, llm
 
 log = logging.getLogger(__name__)
 
@@ -202,7 +202,7 @@ async def publish(key: str, cat: dict, display: dict, framework: Optional[str], 
                  "sample_tests": []}
                 for u in units
             ],
-            "model": settings.vertex_model,
+            "model": llm.active_model_name(),
             "generated_at": now,
             "updated_at": now,
         })

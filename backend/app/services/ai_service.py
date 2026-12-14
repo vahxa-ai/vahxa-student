@@ -1,5 +1,5 @@
 """
-AI plan generation and deadline reminders using Gemma 4 on Google Vertex AI.
+AI plan generation and deadline reminders using the admin-selected model (Gemma 4 or Claude).
 Falls back gracefully if Vertex AI credentials are not configured.
 """
 import asyncio
@@ -9,10 +9,8 @@ import re
 from datetime import date, datetime, time, timedelta
 from typing import Optional
 
-import httpx
-
 from app.core.config import settings
-from app.services import gcp
+from app.services import llm
 from app.models.models import Student, Activity, Subject, CurriculumUnit
 
 logger = logging.getLogger(__name__)
@@ -48,53 +46,13 @@ def _describe_student(student: Student) -> str:
 
 
 def _vertex_configured() -> bool:
-    return gcp.load()
-
-
-def _chat_completions_url() -> str:
-    loc = settings.vertex_location
-    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
-    return f"https://{host}/v1/projects/{gcp.project_id()}/locations/{loc}/endpoints/openapi/chat/completions"
+    """True if any AI provider has credentials (name kept for existing callers)."""
+    return llm.configured()
 
 
 async def _call_llm(prompt: str, max_tokens: int = 2048) -> str:
-    """Call Gemma 4 on Vertex AI through its OpenAI-compatible Chat Completions endpoint."""
-    payload = {
-        "model": settings.vertex_model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You are a helpful student planning assistant. Generate well-organized, practical output using markdown.",
-            },
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.7,
-        "max_tokens": max_tokens,
-    }
-    last_error = ""
-    for attempt in range(_LLM_ATTEMPTS):
-        if attempt:
-            await asyncio.sleep(_LLM_BACKOFF_SECONDS * attempt)
-        headers = {"Authorization": f"Bearer {await gcp.access_token()}"}
-        try:
-            async with httpx.AsyncClient(timeout=180) as client:
-                response = await client.post(_chat_completions_url(), json=payload, headers=headers)
-        except httpx.TransportError as e:            # dropped connection, timeout, DNS…: retry
-            last_error = f"{type(e).__name__}: {e}"
-            continue
-        if response.status_code in _RETRYABLE_STATUS:  # rate limited / temporarily unavailable: retry
-            last_error = f"HTTP {response.status_code}"
-            continue
-        if response.is_error:
-            raise RuntimeError(f"Vertex AI request failed ({response.status_code}): {response.text[:500]}")
-        return response.json()["choices"][0]["message"]["content"]
-    # RuntimeError is mapped to a clean 502 by every AI route
-    raise RuntimeError(f"The AI service is temporarily unavailable — please try again. ({last_error})")
-
-
-_LLM_ATTEMPTS = 3
-_LLM_BACKOFF_SECONDS = 2
-_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+    """Send a prompt to the model the admin selected (Gemma or Claude); see app/services/llm.py."""
+    return await llm.complete(prompt, max_tokens)
 
 
 def _build_plan_prompt(

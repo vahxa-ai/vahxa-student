@@ -11,6 +11,9 @@ import type {
   ConsentInfo,
   ParentChild,
   AdminStudent,
+  AIEffort,
+  AIModelSettings,
+  AIModelTestResult,
   StudentStatus,
   Attempt,
   AttemptQuestion,
@@ -89,6 +92,11 @@ export const adminApi = {
     api.get<AdminStudent[]>("/admin/students", { params: status ? { status } : {} }).then((r) => r.data),
   act: (studentId: number, action: AdminAction, note?: string) =>
     api.post<AdminStudent>(`/admin/students/${studentId}/${action}`, { note: note || null }).then((r) => r.data),
+  aiModel: () => api.get<AIModelSettings>("/admin/ai-model").then((r) => r.data),
+  setAiModel: (modelId: string, effort: AIEffort) =>
+    api.put<AIModelSettings>("/admin/ai-model", { model_id: modelId, effort }).then((r) => r.data),
+  testAiModel: (modelId: string, effort: AIEffort) =>
+    api.post<AIModelTestResult>("/admin/ai-model/test", { model_id: modelId, effort }, { timeout: 120_000 }).then((r) => r.data),
 };
 
 export type StudentProfileInput = Partial<Omit<Student, "id" | "created_at">> & { name: string };
