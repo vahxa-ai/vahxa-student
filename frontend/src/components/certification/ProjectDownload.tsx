@@ -36,16 +36,30 @@ export const ProjectDownload: React.FC<{
     finally { setDownloading(false); }
   };
 
+  const [reconnecting, setReconnecting] = useState(false);
+
   const build = async (force = false) => {
-    setBuilding(true); setError(null);
+    setBuilding(true); setError(null); setReconnecting(false);
     try {
-      const updated = await curriculumApi.generateUnitProject(subjectId, unit.id, force);
-      onUnit(updated);
-      if (updated.project) await download(updated.project.name);
+      // A dropped connection does not stop the build on the server: asking again re-attaches to it
+      // (or returns the finished project), so retry a few times before giving up.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const updated = await curriculumApi.generateUnitProject(subjectId, unit.id, force && attempt === 0);
+          onUnit(updated);
+          if (updated.project) await download(updated.project.name);
+          return;
+        } catch (err) {
+          const networkError = !(err as { response?: unknown })?.response;
+          if (!networkError || attempt >= 3) throw err;
+          setReconnecting(true);
+          await new Promise((r) => setTimeout(r, 5000));
+        }
+      }
     } catch (err) {
       setError(apiErrorMessage(err));
     } finally {
-      setBuilding(false);
+      setBuilding(false); setReconnecting(false);
     }
   };
 
@@ -94,7 +108,9 @@ export const ProjectDownload: React.FC<{
       {building && (
         <p className="flex items-center gap-2 text-xs text-gray-500 mt-3">
           <Loader2 size={12} className="animate-spin text-indigo-500" />
-          Building the project for local, AWS and Google Cloud, then reviewing it so it runs as written. This takes 4–8 minutes — you can keep studying in another tab…
+          {reconnecting
+            ? "The connection dropped — reconnecting to the build, which is still running on the server…"
+            : "Building the project for local, AWS and Google Cloud, then reviewing it so it runs as written. This takes 4–8 minutes — you can keep studying in another tab…"}
         </p>
       )}
       {error && <p className="text-xs text-red-600 mt-3">{error}</p>}

@@ -151,10 +151,17 @@ export const curriculumApi = {
       .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/details`, null, { params: { force } })
       .then((r) => r.data),
   /** Certifications: architecture diagram, sample implementations, hands-on labs and exam tips. */
+  /** Builds take minutes: the server streams keep-alive spaces, then the unit or {"error"} (status already 200). */
   generateUnitProject: (subjectId: number, unitId: number, force = false) =>
     api
-      .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/project`, null, { params: { force } })
-      .then((r) => r.data),
+      .post<CurriculumUnit | { error: string }>(`/subjects/${subjectId}/curriculum/units/${unitId}/project`, null, {
+        params: { force },
+      })
+      .then((r) => {
+        const data = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+        if (data && "error" in data) throw Object.assign(new Error(data.error), { response: { data: { detail: data.error } } });
+        return data as CurriculumUnit;
+      }),
   /** Fetch the built project zip and hand it to the browser as a download. */
   downloadUnitProject: async (subjectId: number, unitId: number, fileName: string) => {
     const r = await api.get<Blob>(`/subjects/${subjectId}/curriculum/units/${unitId}/project.zip`, { responseType: "blob" });
