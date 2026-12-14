@@ -26,6 +26,7 @@ from app.services import gcp
 logger = logging.getLogger(__name__)
 
 GEMMA = "gemma"            # Vertex AI OpenAI-compatible endpoint
+GEMMA_ID = "gemma"         # the default model when nothing (or nothing usable) is configured
 CLAUDE_VERTEX = "claude-vertex"
 CLAUDE_API = "claude-api"
 
@@ -98,8 +99,18 @@ class ActiveChoice:
 _cache: Optional[tuple[float, ActiveChoice]] = None
 
 
+def _gemma_option() -> ModelOption:
+    return option(GEMMA_ID)
+
+
 def _default_choice() -> ActiveChoice:
-    return ActiveChoice(option(settings.default_ai_model) or _catalog()[0], DEFAULT_EFFORT)
+    """DEFAULT_AI_MODEL if it names a usable model, else Gemma."""
+    opt = option(settings.default_ai_model) if settings.default_ai_model else None
+    if opt is None or unavailable_reason(opt):
+        if settings.default_ai_model and settings.default_ai_model != GEMMA_ID:
+            logger.warning("DEFAULT_AI_MODEL=%r is unknown or not configured; using Gemma", settings.default_ai_model)
+        opt = _gemma_option()
+    return ActiveChoice(opt, DEFAULT_EFFORT)
 
 
 async def _load_choice() -> ActiveChoice:
@@ -113,7 +124,13 @@ async def _load_choice() -> ActiveChoice:
         )).scalars()}
     model_row, effort_row = rows.get(SETTING_MODEL), rows.get(SETTING_EFFORT)
     if model_row and option(model_row.value):
-        choice.option = option(model_row.value)
+        saved = option(model_row.value)
+        reason = unavailable_reason(saved)
+        if reason:   # e.g. the Anthropic API key was removed: keep the app working on Gemma
+            logger.warning("Saved AI model %s is not usable (%s); using Gemma", saved.id, reason)
+            choice.option = _gemma_option()
+        else:
+            choice.option = saved
         choice.updated_at, choice.updated_by = model_row.updated_at, model_row.updated_by
     if effort_row and effort_row.value in EFFORTS:
         choice.effort = effort_row.value
