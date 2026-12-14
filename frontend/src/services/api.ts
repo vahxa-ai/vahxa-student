@@ -118,6 +118,15 @@ export const subjectApi = {
   update: (subjectId: number, data: Partial<Subject>) =>
     api.patch<Subject>(`/subjects/${subjectId}`, data).then((r) => r.data),
   delete: (subjectId: number) => api.delete(`/subjects/${subjectId}`),
+  /** Certifications: upload the specification / exam guide (PDF, .docx, .txt, .md). */
+  uploadSpec: (subjectId: number, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return api.post<Subject>(`/subjects/${subjectId}/spec`, form, {
+      headers: { "Content-Type": "multipart/form-data" }, timeout: 120_000,
+    }).then((r) => r.data);
+  },
+  removeSpec: (subjectId: number) => api.delete<Subject>(`/subjects/${subjectId}/spec`).then((r) => r.data),
 };
 
 // --- Curriculum (per subject) ---
@@ -132,6 +141,11 @@ export const curriculumApi = {
   generateUnitDetails: (subjectId: number, unitId: number, force = false) =>
     api
       .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/details`, null, { params: { force } })
+      .then((r) => r.data),
+  /** Certifications: architecture diagram, sample implementations, hands-on labs and exam tips. */
+  generateUnitLab: (subjectId: number, unitId: number, force = false) =>
+    api
+      .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/lab`, null, { params: { force } })
       .then((r) => r.data),
   generateUnitPractice: (subjectId: number, unitId: number, force = false) =>
     api

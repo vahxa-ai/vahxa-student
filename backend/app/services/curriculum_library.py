@@ -75,6 +75,8 @@ def _norm_state(state: Optional[str], country: str) -> str:
 
 def category(student: Student, subject: Subject) -> Optional[dict]:
     """Normalized sharing category, or None if this curriculum should not be shared."""
+    if subject.kind == "certification":
+        return None  # certifications (and any uploaded spec) stay private to the candidate
     if (subject.syllabus_text or "").strip():
         return None  # school-specific
     country = _norm_country(student.country)

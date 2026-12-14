@@ -372,7 +372,30 @@ class AIUnavailableError(RuntimeError):
 _MAX_SYLLABUS_CHARS = 12000
 
 
+def _cert_name(subject: Subject) -> str:
+    parts = [subject.provider, subject.name]
+    name = " ".join(p for p in parts if p and p.lower() not in " ".join(parts[1:]).lower()) or subject.name
+    return f"{name} ({subject.exam_code})" if subject.exam_code else name
+
+
+def _certification_context(student: Student, subject: Subject) -> str:
+    lines = [
+        f"Certification: {_cert_name(subject)}",
+        f"Candidate: a working professional{f' ({student.occupation})' if student.occupation else ''} "
+        "preparing to pass this certification exam and to apply the skills on the job",
+        "Level: pitch everything at the level of the real exam, in its style (scenario-based where the exam is), "
+        "and keep it practical — real services, tools, commands and configuration, not school-level simplifications",
+    ]
+    if subject.exam_date:
+        lines.append(f"Exam date: {subject.exam_date.isoformat()}")
+    if subject.notes:
+        lines.append(f"Candidate's notes: {subject.notes}")
+    return "\n".join(lines)
+
+
 def _curriculum_context(student: Student, subject: Subject) -> str:
+    if subject.is_certification:
+        return _certification_context(student, subject)
     location = ", ".join(p for p in [student.county, student.state, student.country] if p)
     lines = [
         f"Subject: {subject.name}",
@@ -395,10 +418,118 @@ def _parse_json(text: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
+_MAX_SPEC_OUTLINE_CHARS = 80_000    # spec text sent when laying out a certification's domains
+_MAX_SPEC_EXCERPT_CHARS = 8_000     # spec text sent with each domain's materials
+
+
+def _clean_objectives(raw) -> list[str]:
+    return [str(o).strip()[:300] for o in (raw or []) if str(o).strip()][:25]
+
+
+async def _certification_outline(student: Student, subject: Subject) -> dict:
+    spec = (subject.spec_text or "").strip()[:_MAX_SPEC_OUTLINE_CHARS]
+    if spec:
+        source_rules = f"""The candidate uploaded the certification's specification / exam guide below. It is the
+authority: use its domains (or sections) as the units, in its order, keeping its names and weightings, and list
+the objectives / skills it states for each one. Use your knowledge of the official exam only to fill gaps
+(e.g. a domain whose objectives the document doesn't spell out) — never contradict the document.
+
+--- CERTIFICATION SPECIFICATION ---
+{spec}
+--- END SPECIFICATION ---"""
+    else:
+        source_rules = """No specification was uploaded. Use the official, current exam guide / skills outline that the
+certification body publishes for this exam: its domains, their weightings and the objectives in each. If the exam
+has been retired or replaced, use the current version and name it in "framework"."""
+
+    prompt = f"""You are an expert certification trainer. Lay out the curriculum for this certification as its exam
+domains (one unit per domain or major section), in the official order.
+
+{_certification_context(student, subject)}
+
+{source_rules}
+
+Return ONLY a JSON object, no markdown, in exactly this shape:
+{{
+  "framework": "the exam guide / version this follows, e.g. 'AWS SAA-C03 exam guide'",
+  "units": [
+    {{
+      "title": "Domain 1: ...",
+      "overview": "1–2 sentences on what this domain covers, with its exam weighting if known (e.g. '30% of the exam')",
+      "objectives": ["each objective, task statement or skill measured in this domain"]
+    }}
+  ]
+}}
+Use 3–15 units. Keep titles concise. Give every objective the document (or official guide) lists."""
+
+    data = _parse_json(await _call_llm(prompt, max_tokens=6000))
+    units = [
+        {"title": str(u["title"]).strip()[:200], "overview": str(u.get("overview", "")).strip(),
+         "objectives": _clean_objectives(u.get("objectives"))}
+        for u in data.get("units", [])
+        if isinstance(u, dict) and str(u.get("title", "")).strip()
+    ]
+    if not units:
+        raise ValueError("model returned no units")
+    return {
+        "framework": str(data.get("framework") or "").strip()[:200] or None,
+        "source": "spec" if spec else "official",
+        "units": units,
+    }
+
+
+def _objectives_block(unit: CurriculumUnit) -> str:
+    objectives = json.loads(unit.objectives_json) if unit.objectives_json else []
+    if not objectives:
+        return ""
+    return "Exam objectives for this domain (cover ALL of them):\n" + "\n".join(f"  - {o}" for o in objectives)
+
+
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9+#.-]{2,}")
+_STOP = {"the", "and", "for", "with", "that", "this", "from", "into", "using", "use", "domain", "unit",
+         "describe", "identify", "explain", "understand", "knowledge", "skills", "able", "how", "what", "are"}
+
+
+def _spec_excerpt(subject: Subject, unit: CurriculumUnit) -> str:
+    """The parts of the uploaded spec most relevant to this unit (simple keyword overlap ranking)."""
+    spec = subject.spec_text or ""
+    if not spec:
+        return ""
+    query_text = " ".join([unit.title, unit.overview or "", " ".join(json.loads(unit.objectives_json or "[]"))])
+    terms = {w for w in _WORD_RE.findall(query_text.lower()) if w not in _STOP}
+    if not terms:
+        return ""
+    chunks = [c.strip() for c in re.split(r"\n\s*\n", spec) if c.strip()]
+    if len(chunks) < 3:   # no paragraph breaks (common in PDFs) — fall back to fixed windows
+        chunks = [spec[i:i + 1200] for i in range(0, len(spec), 1000)]
+    scored = []
+    for i, chunk in enumerate(chunks):
+        words = set(_WORD_RE.findall(chunk.lower()))
+        score = len(words & terms)
+        if score >= 2:
+            scored.append((score, i))
+    picked, total = [], 0
+    for _, i in sorted(scored, reverse=True):
+        if total + len(chunks[i]) > _MAX_SPEC_EXCERPT_CHARS:
+            continue
+        picked.append(i)
+        total += len(chunks[i])
+    if not picked:
+        return ""
+    excerpt = "\n\n".join(chunks[i] for i in sorted(picked))
+    return f"""Relevant extracts from the candidate's certification specification (stay consistent with it):
+--- SPEC EXTRACTS ---
+{excerpt}
+--- END EXTRACTS ---"""
+
+
 async def generate_curriculum_outline(student: Student, subject: Subject) -> dict:
-    """Return {"framework": str, "source": "syllabus"|"standards", "units": [{"title", "overview"}]}."""
+    """Return {"framework": str, "source": "syllabus"|"standards"|"spec"|"official",
+    "units": [{"title", "overview", "objectives"?}]}."""
     if not _vertex_configured():
         raise AIUnavailableError("Curriculum generation requires Vertex AI (Gemma 4) to be configured.")
+    if subject.is_certification:
+        return await _certification_outline(student, subject)
 
     syllabus = (subject.syllabus_text or "").strip()[:_MAX_SYLLABUS_CHARS]
     if syllabus:
@@ -453,7 +584,38 @@ async def generate_unit_details(
         raise AIUnavailableError("Curriculum generation requires Vertex AI (Gemma 4) to be configured.")
 
     outline = "\n".join(f"  {i + 1}. {t}" for i, t in enumerate(all_unit_titles))
-    prompt = f"""You are an expert teacher writing concise study notes for a student.
+    if subject.is_certification:
+        prompt = f"""You are an expert certification trainer writing study notes for a professional.
+
+{_certification_context(student, subject)}
+Exam guide: {subject.curriculum_framework or "not specified"}
+
+All exam domains (for context — cover ONLY the target domain, avoid repeating other domains):
+{outline}
+
+Target domain: {unit.title}
+Overview: {unit.overview or "—"}
+{_objectives_block(unit)}
+
+{_spec_excerpt(subject, unit)}
+
+Return ONLY a JSON object, no markdown, in exactly this shape:
+{{
+  "summary": "a clear 150–250 word overview of what this domain tests and how the pieces fit together",
+  "key_concepts": [
+    {{"name": "concept, service or technique", "explanation": "2–4 sentences: what it is, when to choose it over the alternatives, and the trade-offs the exam probes"}}
+  ],
+  "formulas": [
+    {{"name": "fact to memorise", "expression": "the limit, number, command, syntax, port or rule", "explanation": "when it matters / how the exam uses it"}}
+  ]
+}}
+Rules:
+- 6–12 key concepts that together cover every objective listed above.
+- "formulas" holds the key facts to memorise: quotas and limits, defaults, CLI commands or syntax, protocol
+  ports, formulas, decision rules. Plain text, no LaTeX. Use [] if the domain truly has none.
+- Be accurate and current; if something varies by version or region, say so."""
+    else:
+        prompt = f"""You are an expert teacher writing concise study notes for a student.
 
 {_curriculum_context(student, subject)}
 Curriculum: {subject.curriculum_framework or "not specified"}
@@ -481,7 +643,7 @@ Rules:
 - If the subject has no formulas (e.g. history, literature), return "formulas": [].
 - Pitch everything at the student's grade level."""
 
-    data = _parse_json(await _call_llm(prompt, max_tokens=3000))
+    data = _parse_json(await _call_llm(prompt, max_tokens=4500 if subject.is_certification else 3000))
     summary = str(data.get("summary") or "").strip()
     if not summary:
         raise ValueError("model returned no summary")
@@ -526,6 +688,7 @@ Formulas:
 Curriculum: {subject.curriculum_framework or "not specified"}
 Unit: {unit.title}
 Unit overview: {unit.overview or "—"}
+{_objectives_block(unit)}
 
 {notes}
 
@@ -600,6 +763,7 @@ async def generate_unit_quiz(
 Curriculum: {subject.curriculum_framework or "not specified"}
 Unit: {unit.title}
 Unit overview: {unit.overview or "—"}
+{_objectives_block(unit)}
 
 {_notes_block(details)}
 
@@ -776,6 +940,7 @@ async def generate_sample_test(
 Curriculum: {subject.curriculum_framework or "not specified"}
 Unit: {unit.title}
 Unit overview: {unit.overview or "—"}
+{_objectives_block(unit)}
 
 {_notes_block(details)}
 
@@ -869,4 +1034,119 @@ Rules:
         "instructions": str(data.get("instructions") or "Answer all questions. Show your working.").strip(),
         "total_marks": total,
         "sections": sections,
+    }
+
+
+# ─── Certifications: architecture, implementations and hands-on labs ──────────
+
+_MERMAID_FENCE = re.compile(r"^\s*```(?:mermaid)?\s*|\s*```\s*$")
+
+
+def _clean_mermaid(source: str) -> str:
+    source = _MERMAID_FENCE.sub("", str(source or "")).strip()
+    lines = source.splitlines()
+    if not lines or not re.match(r"^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram)\b", lines[0].strip()):
+        return ""
+    return source[:6000]
+
+
+def _text(value, limit: int = 4000) -> str:
+    return str(value or "").strip()[:limit]
+
+
+async def generate_unit_lab(
+    student: Student, subject: Subject, unit: CurriculumUnit, details: Optional[dict]
+) -> dict:
+    """Hands-on material for one certification domain:
+    {"architecture": {"title", "description", "mermaid", "components": [{"name", "role"}]},
+     "implementations": [{"title", "description", "language", "code", "walkthrough"}],
+     "labs": [{"title", "goal", "steps": [str], "verify"}],
+     "exam_tips": [str]}"""
+    if not _vertex_configured():
+        raise AIUnavailableError("Curriculum generation requires Vertex AI (Gemma 4) to be configured.")
+
+    prompt = f"""You are a senior practitioner and certification trainer. Help a professional master both the
+concepts and the hands-on implementation skills for one exam domain.
+
+{_certification_context(student, subject)}
+Exam guide: {subject.curriculum_framework or "not specified"}
+Domain: {unit.title}
+Overview: {unit.overview or "—"}
+{_objectives_block(unit)}
+
+{_notes_block(details)}
+
+{_spec_excerpt(subject, unit)}
+
+Return ONLY a JSON object, no markdown outside the JSON strings, in exactly this shape:
+{{
+  "architecture": {{
+    "title": "name of a realistic reference architecture that exercises this domain",
+    "description": "120–200 words: the scenario, how requests/data flow, and the design decisions and trade-offs the exam tests",
+    "mermaid": "a Mermaid flowchart of that architecture (see rules)",
+    "components": [{{"name": "component / service", "role": "what it does here and why it was chosen"}}]
+  }},
+  "implementations": [
+    {{
+      "title": "what this sample builds",
+      "description": "1–2 sentences: the objective(s) it demonstrates",
+      "language": "e.g. python, bash, terraform, yaml, json, sql, powershell, java",
+      "code": "complete, working, commented code or configuration",
+      "walkthrough": "how it works, how to run it, and what to change for production"
+    }}
+  ],
+  "labs": [
+    {{
+      "title": "hands-on exercise",
+      "goal": "what the learner will be able to do",
+      "steps": ["one concrete action per step — console clicks, CLI commands or code to write"],
+      "verify": "how to check it worked"
+    }}
+  ],
+  "exam_tips": ["how this domain is examined: keywords in scenarios, common traps, how to pick between similar options"]
+}}
+Rules:
+- Mermaid: start with "flowchart LR" (or "flowchart TD"). Node ids are short alphanumeric words; put every label
+  in double quotes, e.g. A["Load balancer"] --> B["App servers (Auto Scaling)"]. Use subgraph ... end for
+  networks/tiers. No HTML, no styling directives, no semicolons. Escape newlines in the JSON string as \\n.
+- 2–3 implementations, using the tools and languages this certification actually uses (official SDKs, CLI,
+  infrastructure-as-code, config files or queries). Code must be correct and runnable; no placeholders except
+  clearly marked values like <your-bucket-name>. Never include real secrets.
+- 2–3 labs that build on each other, 5–10 steps each; prefer free-tier / local / sandbox options and include a
+  clean-up step when resources cost money.
+- 5–8 exam tips.
+- Cover the domain's objectives; be accurate and current."""
+
+    data = _parse_json(await _call_llm(prompt, max_tokens=8000))
+    arch = data.get("architecture") if isinstance(data.get("architecture"), dict) else {}
+    architecture = {
+        "title": _text(arch.get("title"), 200),
+        "description": _text(arch.get("description")),
+        "mermaid": _clean_mermaid(arch.get("mermaid")),
+        "components": [
+            {"name": _text(c.get("name"), 200), "role": _text(c.get("role"), 1000)}
+            for c in arch.get("components", []) if isinstance(c, dict) and c.get("name")
+        ],
+    }
+    implementations = [
+        {"title": _text(i.get("title"), 200), "description": _text(i.get("description"), 1000),
+         "language": _text(i.get("language"), 30).lower(), "code": _text(i.get("code"), 20000),
+         "walkthrough": _text(i.get("walkthrough"))}
+        for i in data.get("implementations", [])
+        if isinstance(i, dict) and _text(i.get("title")) and _text(i.get("code"))
+    ]
+    labs = [
+        {"title": _text(l.get("title"), 200), "goal": _text(l.get("goal"), 1000),
+         "steps": [_text(s, 2000) for s in l.get("steps", []) if _text(s)],
+         "verify": _text(l.get("verify"), 2000)}
+        for l in data.get("labs", []) if isinstance(l, dict) and _text(l.get("title"))
+    ]
+    tips = [_text(t, 1000) for t in data.get("exam_tips", []) if _text(t)]
+    if not (architecture["description"] or implementations or labs):
+        raise ValueError("model returned no lab content")
+    return {
+        "architecture": architecture if (architecture["description"] or architecture["mermaid"]) else None,
+        "implementations": implementations,
+        "labs": labs,
+        "exam_tips": tips,
     }

@@ -130,6 +130,9 @@ class SubjectCreate(BaseModel):
     exam_date: Optional[date] = None
     notes: Optional[str] = None
     syllabus_text: Optional[str] = None
+    kind: Optional[str] = Field(default=None, pattern="^(subject|certification)$")
+    provider: Optional[str] = Field(default=None, max_length=100)
+    exam_code: Optional[str] = Field(default=None, max_length=50)
 
 
 class SubjectUpdate(BaseModel):
@@ -142,6 +145,8 @@ class SubjectUpdate(BaseModel):
     exam_date: Optional[date] = None
     notes: Optional[str] = None
     syllabus_text: Optional[str] = None
+    provider: Optional[str] = Field(default=None, max_length=100)
+    exam_code: Optional[str] = Field(default=None, max_length=50)
 
 
 class SubjectOut(BaseModel):
@@ -158,6 +163,12 @@ class SubjectOut(BaseModel):
     curriculum_framework: Optional[str]
     curriculum_source: Optional[str]
     curriculum_generated_at: Optional[datetime]
+    kind: Optional[str] = None
+    provider: Optional[str] = None
+    exam_code: Optional[str] = None
+    spec_filename: Optional[str] = None
+    spec_uploaded_at: Optional[datetime] = None
+    spec_chars: Optional[int] = None          # length of the extracted text (the text itself isn't sent)
 
     class Config:
         from_attributes = True
@@ -189,6 +200,40 @@ class PracticeQuestion(BaseModel):
     difficulty: str = "medium"       # easy | medium | hard
 
 
+class ArchitectureComponent(BaseModel):
+    name: str
+    role: str = ""
+
+
+class Architecture(BaseModel):
+    title: str = ""
+    description: str = ""
+    mermaid: str = ""                # Mermaid flowchart source, rendered in the browser
+    components: list[ArchitectureComponent] = []
+
+
+class Implementation(BaseModel):
+    title: str
+    description: str = ""
+    language: str = ""
+    code: str
+    walkthrough: str = ""
+
+
+class HandsOnLab(BaseModel):
+    title: str
+    goal: str = ""
+    steps: list[str] = []
+    verify: str = ""
+
+
+class UnitLab(BaseModel):
+    architecture: Optional[Architecture] = None
+    implementations: list[Implementation] = []
+    labs: list[HandsOnLab] = []
+    exam_tips: list[str] = []
+
+
 class CurriculumUnitOut(BaseModel):
     id: int
     position: int
@@ -200,13 +245,16 @@ class CurriculumUnitOut(BaseModel):
     practice_generated_at: Optional[datetime] = None
     quiz_size: Optional[int] = None                  # questions in the unit's quiz bank (answers never sent here)
     quiz_generated_at: Optional[datetime] = None
+    objectives: Optional[list[str]] = None           # certifications: exam objectives in this domain
+    lab: Optional[UnitLab] = None                    # certifications: architecture, implementations, labs
+    lab_generated_at: Optional[datetime] = None
     from_library: bool = False       # served from the shared library on this request
 
 
 class CurriculumOut(BaseModel):
     subject_id: int
     framework: Optional[str]
-    source: Optional[str]            # "syllabus" | "standards"
+    source: Optional[str]            # "syllabus" | "standards" | certifications: "spec" | "official"
     generated_at: Optional[datetime]
     shared: bool = False             # linked to the shared library for this student's category
     from_library: bool = False       # loaded from the shared library on this request (no AI call)

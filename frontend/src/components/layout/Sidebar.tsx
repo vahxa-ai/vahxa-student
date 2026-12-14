@@ -2,7 +2,7 @@ import React from "react";
 import { NavLink } from "react-router-dom";
 import {
   UserRound, ListChecks, Sparkles, Home,
-  Settings, GraduationCap, Zap, Users, ShieldCheck, LogOut, X, Compass,
+  Settings, GraduationCap, Zap, Users, ShieldCheck, LogOut, X, Compass, Award,
 } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 import { authApi } from "../../services/api";
@@ -18,6 +18,7 @@ const STUDENT_NAV = [
   { to: "/profile",       icon: UserRound,    label: "My Profile"    },
   { to: "/settings",      icon: Settings,     label: "Settings"      },
 ];
+const CERTIFICATIONS_NAV = { to: "/certifications", icon: Award, label: "Certifications" };
 const ADMIN_NAV = [{ to: "/admin", icon: Users, label: "Students" }];
 const PARENT_NAV = [{ to: "/parent", icon: ShieldCheck, label: "Parental consent" }];
 
@@ -31,7 +32,12 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ mode, open, onClose }) => {
   const { me, student, setMe } = useAppStore();
   const navItems = [
-    ...(mode === "student" ? STUDENT_NAV : mode === "admin" ? ADMIN_NAV : []),
+    ...(mode === "student"
+      ? (student?.profile_type === "professional"
+          // professionals get Certifications right after the Academic Tracker
+          ? [...STUDENT_NAV.slice(0, 3), CERTIFICATIONS_NAV, ...STUDENT_NAV.slice(3)]
+          : STUDENT_NAV)
+      : mode === "admin" ? ADMIN_NAV : []),
     ...(me?.is_parent || mode === "parent" ? PARENT_NAV : []),
   ];
   const displayName = student?.name ?? me?.user.name ?? me?.user.email ?? "";

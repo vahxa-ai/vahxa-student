@@ -174,6 +174,23 @@ class Subject(Base):
     # Shared-library category key; None = private (syllabus-based or incomplete profile)
     curriculum_library_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
+    # "certification" for a professional certification exam; NULL = a school subject
+    kind: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    provider: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)       # e.g. "AWS", "Microsoft"
+    exam_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)       # e.g. "SAA-C03"
+    # Uploaded certification specification / exam guide — text extracted on upload (the file isn't kept)
+    spec_filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    spec_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    spec_uploaded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    @property
+    def spec_chars(self) -> Optional[int]:
+        return len(self.spec_text) if self.spec_text else None
+
+    @property
+    def is_certification(self) -> bool:
+        return self.kind == "certification"
+
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     deadlines: Mapped[list["Deadline"]] = relationship("Deadline", back_populates="subject", cascade="all, delete-orphan")
@@ -197,6 +214,11 @@ class CurriculumUnit(Base):
     practice_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     quiz_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)   # MCQ bank: [{id, question, options, answer, explanation, difficulty}]
     quiz_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Certifications: the exam objectives this unit (domain) covers, and its hands-on material —
+    # {architecture: {title, description, mermaid, components}, implementations, labs, exam_tips}
+    objectives_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lab_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lab_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     subject: Mapped["Subject"] = relationship("Subject", back_populates="units")
 

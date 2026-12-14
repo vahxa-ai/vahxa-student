@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db
 from app.models.models import Subject, CurriculumUnit, Student, SampleTest
-from app.schemas.schemas import CurriculumOut, CurriculumUnitOut, UnitDetails, PracticeQuestion
+from app.schemas.schemas import CurriculumOut, CurriculumUnitOut, UnitDetails, PracticeQuestion, UnitLab
 from app.services import ai_service, curriculum_library
 from app.api.deps import get_approved_student
 from app.api.routes.subjects import own_subject
@@ -36,6 +36,9 @@ def _unit_out(unit: CurriculumUnit, from_library: bool = False) -> CurriculumUni
         practice_generated_at=unit.practice_generated_at,
         quiz_size=len(json.loads(unit.quiz_json)) if unit.quiz_json else None,   # never expose the answers here
         quiz_generated_at=unit.quiz_generated_at,
+        objectives=json.loads(unit.objectives_json) if unit.objectives_json else None,
+        lab=UnitLab(**json.loads(unit.lab_json)) if unit.lab_json else None,
+        lab_generated_at=unit.lab_generated_at,
         from_library=from_library,
     )
 
@@ -147,6 +150,7 @@ async def _replace_units(subject: Subject, units: list[dict], db: AsyncSession) 
             practice_generated_at=_parse_iso(u.get("practice_generated_at")) if practice else None,
             quiz_json=json.dumps(u["quiz"]) if u.get("quiz") else None,
             quiz_generated_at=_parse_iso(u.get("quiz_generated_at")) if u.get("quiz") else None,
+            objectives_json=json.dumps(u["objectives"]) if u.get("objectives") else None,
         ))
 
 
@@ -279,4 +283,25 @@ async def prepare_unit_quiz(
     subject = await own_subject(subject_id, student, db)
     unit = await _get_unit(subject_id, unit_id, db)
     await ensure_quiz_banks(student, subject, [unit], db, force=force)
+    return _unit_out(unit)
+
+
+@router.post("/units/{unit_id}/lab", response_model=CurriculumUnitOut)
+async def generate_unit_lab(
+    subject_id: int, unit_id: int, force: bool = False,
+    student: Student = Depends(get_approved_student), db: AsyncSession = Depends(get_db)
+):
+    """Certifications: reference architecture (diagram), sample implementations, hands-on labs and exam tips
+    for one exam domain. Cached per unit; force=true regenerates. Never shared — certification material is private."""
+    subject = await own_subject(subject_id, student, db)
+    if not subject.is_certification:
+        raise HTTPException(status_code=400, detail="Architecture and labs are available for certifications only.")
+    unit = await _get_unit(subject_id, unit_id, db)
+    if unit.lab_json and not force:
+        return _unit_out(unit)
+    details = json.loads(unit.details_json) if unit.details_json else None
+    lab = await _run_ai(ai_service.generate_unit_lab(student, subject, unit, details))
+    unit.lab_json = json.dumps(lab)
+    unit.lab_generated_at = datetime.utcnow()
+    await db.flush()
     return _unit_out(unit)

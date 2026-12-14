@@ -59,9 +59,18 @@ export interface Subject {
   notes: string | null;
   syllabus_text: string | null;
   curriculum_framework: string | null;
-  curriculum_source: "syllabus" | "standards" | null;
+  curriculum_source: CurriculumSource | null;
   curriculum_generated_at: string | null;
+  kind: "subject" | "certification" | null;
+  provider: string | null;            // certifications, e.g. "AWS"
+  exam_code: string | null;           // certifications, e.g. "SAA-C03"
+  spec_filename: string | null;       // uploaded certification specification
+  spec_uploaded_at: string | null;
+  spec_chars: number | null;
 }
+
+/** syllabus / standards: school subjects. spec / official: certifications (uploaded spec, or the official exam guide). */
+export type CurriculumSource = "syllabus" | "standards" | "spec" | "official";
 
 export interface KeyConcept {
   name: string;
@@ -100,13 +109,28 @@ export interface CurriculumUnit {
   practice_generated_at: string | null;
   quiz_size: number | null;          // questions in the unit's quiz bank
   quiz_generated_at: string | null;
+  objectives: string[] | null;       // certifications: exam objectives in this domain
+  lab: UnitLab | null;               // certifications: architecture, implementations, labs
+  lab_generated_at: string | null;
   from_library: boolean;
+}
+
+export interface UnitLab {
+  architecture: {
+    title: string;
+    description: string;
+    mermaid: string;                 // Mermaid flowchart source
+    components: { name: string; role: string }[];
+  } | null;
+  implementations: { title: string; description: string; language: string; code: string; walkthrough: string }[];
+  labs: { title: string; goal: string; steps: string[]; verify: string }[];
+  exam_tips: string[];
 }
 
 export interface Curriculum {
   subject_id: number;
   framework: string | null;
-  source: "syllabus" | "standards" | null;
+  source: CurriculumSource | null;
   generated_at: string | null;
   shared: boolean;          // linked to the shared library for this student's category
   from_library: boolean;    // loaded from the shared library on this request (no AI call)

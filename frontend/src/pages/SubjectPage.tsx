@@ -4,10 +4,12 @@ import { format } from "date-fns";
 import {
   ArrowLeft, BookOpen, ChevronDown, FileText, Lightbulb, Loader2,
   MapPin, RefreshCw, Sigma, Sparkles, AlertTriangle, Check, Users, Zap, HelpCircle, ClipboardCheck, Timer, Trophy, Printer,
+  Award, Calendar, FileCheck2, ListChecks, Network, Trash2, Upload,
 } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { subjectApi, curriculumApi, quizApi, sampleTestApi, apiErrorMessage } from "../services/api";
 import type { Subject, Curriculum, CurriculumUnit, PracticeQuestion, AttemptSummary, SampleTestList } from "../types";
+import { UnitLabPanel } from "../components/certification/UnitLabPanel";
 
 // ─── Practice questions ───────────────────────────────────────────────────────
 
@@ -56,7 +58,7 @@ const PracticeCard: React.FC<{ q: PracticeQuestion; index: number }> = ({ q, ind
 
 // ─── Unit notes ───────────────────────────────────────────────────────────────
 
-const UnitNotes: React.FC<{ unit: CurriculumUnit }> = ({ unit }) => {
+const UnitNotes: React.FC<{ unit: CurriculumUnit; certification?: boolean }> = ({ unit, certification }) => {
   const d = unit.details!;
   return (
     <div className="space-y-5">
@@ -86,7 +88,7 @@ const UnitNotes: React.FC<{ unit: CurriculumUnit }> = ({ unit }) => {
       {d.formulas.length > 0 && (
         <section>
           <h4 className="flex items-center gap-1.5 text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
-            <Sigma size={13} className="text-violet-500" /> Formulas
+            <Sigma size={13} className="text-violet-500" /> {certification ? "Key facts to memorise" : "Formulas"}
           </h4>
           <div className="space-y-2">
             {d.formulas.map((f, i) => (
@@ -99,6 +101,78 @@ const UnitNotes: React.FC<{ unit: CurriculumUnit }> = ({ unit }) => {
           </div>
         </section>
       )}
+    </div>
+  );
+};
+
+// ─── Certification specification ──────────────────────────────────────────────
+
+const SpecCard: React.FC<{ subject: Subject; hasUnits: boolean; onChange: (s: Subject) => void }> = ({ subject, hasUnits, onChange }) => {
+  const [busy, setBusy] = useState<"upload" | "remove" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [justUploaded, setJustUploaded] = useState(false);
+  const inputRef = React.useRef<HTMLInputElement>(null);
+
+  const upload = async (file: File | undefined) => {
+    if (!file) return;
+    setBusy("upload"); setError(null);
+    try { onChange(await subjectApi.uploadSpec(subject.id, file)); setJustUploaded(true); }
+    catch (err) { setError(apiErrorMessage(err)); }
+    finally { setBusy(null); if (inputRef.current) inputRef.current.value = ""; }
+  };
+  const remove = async () => {
+    if (!window.confirm("Remove the uploaded specification? Your existing study materials are kept.")) return;
+    setBusy("remove"); setError(null);
+    try { onChange(await subjectApi.removeSpec(subject.id)); setJustUploaded(false); }
+    catch (err) { setError(apiErrorMessage(err)); }
+    finally { setBusy(null); }
+  };
+
+  return (
+    <div className="bg-white rounded-xl shadow-sm border border-gray-100 mb-5 p-5">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-gray-700 flex items-center gap-2">
+            <FileText size={15} className="text-indigo-500" /> Certification specification
+          </h2>
+          {subject.spec_filename ? (
+            <p className="text-xs text-emerald-700 mt-1 flex items-center gap-1.5 flex-wrap">
+              <FileCheck2 size={12} /> <b>{subject.spec_filename}</b>
+              <span className="text-gray-400">
+                · {Math.round((subject.spec_chars ?? 0) / 1000)}k characters read
+                {subject.spec_uploaded_at && ` · uploaded ${format(new Date(subject.spec_uploaded_at + "Z"), "MMM d")}`}
+              </span>
+            </p>
+          ) : (
+            <p className="text-xs text-gray-500 mt-1 max-w-xl">
+              Upload the exam guide, skills outline or syllabus (PDF, Word, .txt or .md, up to 15 MB). The exam domains,
+              notes, diagrams, labs and questions will follow it. Without one, the official exam guide is used.
+            </p>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <input ref={inputRef} type="file" className="hidden" accept=".pdf,.docx,.txt,.md,.markdown"
+            onChange={(e) => upload(e.target.files?.[0])} />
+          <button onClick={() => inputRef.current?.click()} disabled={busy !== null}
+            className="flex items-center gap-1.5 text-xs font-medium border border-indigo-300 text-indigo-600 rounded-lg px-3 py-1.5 hover:bg-indigo-50 disabled:opacity-50">
+            {busy === "upload" ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
+            {busy === "upload" ? "Reading…" : subject.spec_filename ? "Replace" : "Upload document"}
+          </button>
+          {subject.spec_filename && (
+            <button onClick={remove} disabled={busy !== null} title="Remove"
+              className="p-1.5 text-gray-400 hover:text-rose-500 disabled:opacity-50">
+              {busy === "remove" ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+            </button>
+          )}
+        </div>
+      </div>
+      {error && <p className="text-sm text-red-600 mt-2">{error}</p>}
+      {justUploaded && hasUnits && (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2 mt-3">
+          Uploaded. Use <b>Regenerate</b> below to rebuild the exam domains from this document.
+        </p>
+      )}
+      <p className="text-[11px] text-gray-400 mt-2">Only the document's text is kept, privately with this certification. It isn't shared with anyone.</p>
     </div>
   );
 };
@@ -127,6 +201,8 @@ export const SubjectPage: React.FC = () => {
   const [unitErrors, setUnitErrors] = useState<Record<number, string>>({});
   const [practiceLoadingId, setPracticeLoadingId] = useState<number | null>(null);
   const [practiceErrors, setPracticeErrors] = useState<Record<number, string>>({});
+  const [labLoadingId, setLabLoadingId] = useState<number | null>(null);
+  const [labErrors, setLabErrors] = useState<Record<number, string>>({});
 
   // quizzes & tests
   const navigate = useNavigate();
@@ -300,6 +376,18 @@ export const SubjectPage: React.FC = () => {
     }
   };
 
+  const loadLab = async (unit: CurriculumUnit, force = false) => {
+    setLabLoadingId(unit.id);
+    setLabErrors(({ [unit.id]: _, ...rest }) => rest);
+    try {
+      replaceUnit(await curriculumApi.generateUnitLab(subjectId, unit.id, force));
+    } catch (err) {
+      setLabErrors((e) => ({ ...e, [unit.id]: apiErrorMessage(err) }));
+    } finally {
+      setLabLoadingId(null);
+    }
+  };
+
   const loadUnitNotes = async (unit: CurriculumUnit, force = false) => {
     setLoadingUnitId(unit.id);
     setUnitErrors(({ [unit.id]: _, ...rest }) => rest);
@@ -342,28 +430,40 @@ export const SubjectPage: React.FC = () => {
   }
 
   const hasUnits = curriculum.units.length > 0;
+  const isCert = subject.kind === "certification";
+  const backTo = isCert ? { to: "/certifications", label: "Certifications" } : { to: "/study-planner", label: "Academic Tracker" };
+  const certLine = [subject.exam_code, subject.exam_date && `Exam ${format(new Date(subject.exam_date + "T00:00"), "MMM d, yyyy")}`]
+    .filter(Boolean).join(" · ");
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-4xl mx-auto">
-      <Link to="/study-planner" className="inline-flex items-center gap-1.5 text-sm text-indigo-600 hover:text-indigo-800 mb-4">
-        <ArrowLeft size={14} /> Academic Tracker
+      <Link to={backTo.to} className="inline-flex items-center gap-1.5 text-sm text-indigo-600 hover:text-indigo-800 mb-4">
+        <ArrowLeft size={14} /> {backTo.label}
       </Link>
 
       {/* Header */}
       <div className="flex items-start gap-3 mb-6">
         <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-200 flex-shrink-0">
-          <BookOpen size={18} className="text-white" />
+          {isCert ? <Award size={18} className="text-white" /> : <BookOpen size={18} className="text-white" />}
         </div>
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold text-gray-800">{subject.name}</h1>
+          <h1 className="text-2xl font-bold text-gray-800">{isCert ? [subject.provider, subject.name].filter(Boolean).join(" ") : subject.name}</h1>
+          {isCert ? (
+            <p className="text-gray-400 text-xs mt-0.5 flex items-center gap-1 flex-wrap">
+              {certLine ? <><Calendar size={11} /> {certLine}</> : "Exam domains · notes · architecture · labs · practice exams"}
+            </p>
+          ) : (
           <p className="text-gray-400 text-xs mt-0.5 flex items-center gap-1 flex-wrap">
             {subject.teacher && <span>Teacher: {subject.teacher} ·</span>}
             {context ? <><MapPin size={11} /> {context}</> : "Curriculum · units · key concepts · formulas"}
           </p>
+          )}
         </div>
       </div>
 
-      {!location && (
+      {isCert && <SpecCard subject={subject} hasUnits={hasUnits} onChange={setSubject} />}
+
+      {!isCert && !location && (
         <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 mb-5 text-sm text-amber-800">
           <AlertTriangle size={15} className="flex-shrink-0 mt-0.5" />
           <span>
@@ -374,6 +474,7 @@ export const SubjectPage: React.FC = () => {
       )}
 
       {/* Syllabus */}
+      {!isCert && (
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 mb-5">
         <button
           type="button"
@@ -414,15 +515,23 @@ export const SubjectPage: React.FC = () => {
           </div>
         )}
       </div>
+      )}
 
       {/* Curriculum */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-100">
         <div className="px-5 py-4 border-b border-gray-100 flex items-center justify-between gap-3 flex-wrap">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-gray-700">
-              Curriculum{curriculum.framework ? ` — ${curriculum.framework}` : ""}
+              {isCert ? "Exam domains" : "Curriculum"}{curriculum.framework ? ` — ${curriculum.framework}` : ""}
             </h2>
-            {curriculum.source && (
+            {isCert && curriculum.source && (
+              <p className={`text-xs mt-0.5 ${curriculum.source === "spec" ? "text-emerald-600" : "text-amber-600"}`}>
+                {curriculum.source === "spec"
+                  ? "Built from your uploaded specification"
+                  : "Based on the official exam guide as the AI knows it. Upload the current specification for an exact match."}
+              </p>
+            )}
+            {!isCert && curriculum.source && (
               <p className={`text-xs mt-0.5 ${curriculum.source === "syllabus" ? "text-emerald-600" : "text-amber-600"}`}>
                 {curriculum.source === "syllabus"
                   ? "Built from your syllabus"
@@ -528,9 +637,11 @@ export const SubjectPage: React.FC = () => {
         {!hasUnits ? (
           <div className="px-5 py-10 text-center">
             <Sparkles size={28} className="mx-auto text-indigo-300 mb-3" />
-            <p className="text-sm text-gray-600 mb-1">No curriculum loaded yet</p>
+            <p className="text-sm text-gray-600 mb-1">{isCert ? "No study plan yet" : "No curriculum loaded yet"}</p>
             <p className="text-xs text-gray-400 mb-5">
-              Gemma will lay out this course's units or chapters{syllabus.trim() ? " from your syllabus" : ` for ${context || "your grade and region"}`}.
+              {isCert
+                ? `Gemma will lay out the exam domains and objectives${subject.spec_filename ? " from your uploaded specification" : " from the official exam guide"}.`
+                : <>Gemma will lay out this course's units or chapters{syllabus.trim() ? " from your syllabus" : ` for ${context || "your grade and region"}`}.</>}
             </p>
             <button
               onClick={generate}
@@ -538,8 +649,8 @@ export const SubjectPage: React.FC = () => {
               className="inline-flex items-center gap-2 bg-gradient-to-r from-indigo-500 to-violet-500 text-white rounded-xl px-5 py-2.5 text-sm font-semibold hover:opacity-90 disabled:opacity-60 transition-opacity shadow-md shadow-indigo-200"
             >
               {generating
-                ? <><Loader2 size={15} className="animate-spin" /> Building curriculum…</>
-                : <><Sparkles size={15} /> Load Curriculum</>}
+                ? <><Loader2 size={15} className="animate-spin" /> {isCert ? "Building study plan…" : "Building curriculum…"}</>
+                : <><Sparkles size={15} /> {isCert ? "Build study plan" : "Load Curriculum"}</>}
             </button>
           </div>
         ) : (
@@ -590,7 +701,56 @@ export const SubjectPage: React.FC = () => {
                         </div>
                       ) : unit.details ? (
                         <>
-                          <UnitNotes unit={unit} />
+                          {unit.objectives && unit.objectives.length > 0 && (
+                            <section className="mb-5">
+                              <h4 className="flex items-center gap-1.5 text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+                                <ListChecks size={13} className="text-indigo-500" /> Exam objectives
+                              </h4>
+                              <ul className="space-y-1">
+                                {unit.objectives.map((o, oi) => (
+                                  <li key={oi} className="flex gap-2 text-sm text-gray-700"><Check size={13} className="text-indigo-400 flex-shrink-0 mt-1" />{o}</li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+                          <UnitNotes unit={unit} certification={isCert} />
+
+                          {isCert && (
+                            <section className="mt-5 rounded-xl border border-teal-100 bg-teal-50/30 p-4">
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                                <div className="min-w-0">
+                                  <h4 className="flex items-center gap-1.5 text-xs font-semibold text-gray-600 uppercase tracking-wide">
+                                    <Network size={13} className="text-teal-600" /> Architecture &amp; implementation
+                                  </h4>
+                                  <p className="text-xs text-gray-500 mt-0.5">Reference architecture diagram, sample code, hands-on labs and exam tips</p>
+                                </div>
+                                {unit.lab && (
+                                  <button onClick={() => loadLab(unit, true)} disabled={labLoadingId !== null}
+                                    className="flex items-center gap-1 text-xs text-gray-400 hover:text-teal-700 disabled:opacity-40">
+                                    <RefreshCw size={11} /> Regenerate
+                                  </button>
+                                )}
+                              </div>
+                              {labLoadingId === unit.id ? (
+                                <p className="flex items-center gap-2 text-sm text-gray-500 py-2">
+                                  <Loader2 size={14} className="animate-spin text-teal-600" />
+                                  Designing the architecture, writing sample code and labs. This takes about a minute…
+                                </p>
+                              ) : labErrors[unit.id] ? (
+                                <div className="text-sm">
+                                  <p className="text-red-600 mb-1">{labErrors[unit.id]}</p>
+                                  <button onClick={() => loadLab(unit)} className="text-xs font-medium text-teal-700 hover:underline">Try again</button>
+                                </div>
+                              ) : unit.lab ? (
+                                <UnitLabPanel key={unit.lab_generated_at ?? ""} lab={unit.lab} />
+                              ) : (
+                                <button onClick={() => loadLab(unit)} disabled={labLoadingId !== null}
+                                  className="inline-flex items-center gap-1.5 bg-teal-600 text-white rounded-lg px-4 py-2 text-sm font-semibold hover:bg-teal-700 disabled:opacity-50">
+                                  <Network size={14} /> Build architecture &amp; labs
+                                </button>
+                              )}
+                            </section>
+                          )}
 
                           <section className="mt-5">
                             <div className="flex items-center justify-between mb-2">
@@ -728,7 +888,7 @@ export const SubjectPage: React.FC = () => {
                               {unit.details.formulas.length > 0 && (
                                 <Link to={`/study-planner/subjects/${subjectId}/print?unit=${unit.id}&mode=formulas`}
                                   className="flex items-center gap-1.5 text-xs font-medium text-indigo-600 hover:text-indigo-800">
-                                  <Sigma size={12} /> Formula sheet
+                                  <Sigma size={12} /> {isCert ? "Key facts sheet" : "Formula sheet"}
                                 </Link>
                               )}
                             </div>
