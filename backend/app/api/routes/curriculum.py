@@ -3,14 +3,16 @@ import json
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db
 from app.models.models import Subject, CurriculumUnit, Student, SampleTest
-from app.schemas.schemas import CurriculumOut, CurriculumUnitOut, UnitDetails, PracticeQuestion, UnitLab
-from app.services import ai_service, curriculum_library
+from app.schemas.schemas import (
+    CurriculumOut, CurriculumUnitOut, UnitDetails, PracticeQuestion, UnitLab, UnitProjectOut,
+)
+from app.services import ai_service, curriculum_library, lab_project
 from app.api.deps import get_approved_student
 from app.api.routes.subjects import own_subject
 
@@ -39,6 +41,8 @@ def _unit_out(unit: CurriculumUnit, from_library: bool = False) -> CurriculumUni
         objectives=json.loads(unit.objectives_json) if unit.objectives_json else None,
         lab=UnitLab(**json.loads(unit.lab_json)) if unit.lab_json else None,
         lab_generated_at=unit.lab_generated_at,
+        project=UnitProjectOut(**lab_project.summary(unit.project_json)) if unit.project_json else None,
+        project_generated_at=unit.project_generated_at,
         from_library=from_library,
     )
 
@@ -303,5 +307,51 @@ async def generate_unit_lab(
     lab = await _run_ai(ai_service.generate_unit_lab(student, subject, unit, details))
     unit.lab_json = json.dumps(lab)
     unit.lab_generated_at = datetime.utcnow()
+    unit.project_json = unit.project_generated_at = None   # built from the old samples
     await db.flush()
     return _unit_out(unit)
+
+
+async def _certification_unit(subject_id: int, unit_id: int, student: Student, db: AsyncSession):
+    subject = await own_subject(subject_id, student, db)
+    if not subject.is_certification:
+        raise HTTPException(status_code=400, detail="Lab projects are available for certifications only.")
+    return subject, await _get_unit(subject_id, unit_id, db)
+
+
+@router.post("/units/{unit_id}/project", response_model=CurriculumUnitOut)
+async def generate_unit_project(
+    subject_id: int, unit_id: int, force: bool = False,
+    student: Student = Depends(get_approved_student), db: AsyncSession = Depends(get_db)
+):
+    """Certifications: package the domain's sample implementations as a runnable project (README with per-OS
+    setup and run steps, run scripts, source, docs). Cached per unit; force=true rebuilds."""
+    subject, unit = await _certification_unit(subject_id, unit_id, student, db)
+    if not unit.lab_json:
+        raise HTTPException(status_code=409, detail="Build the architecture & labs for this domain first.")
+    if unit.project_json and not force:
+        return _unit_out(unit)
+    lab = json.loads(unit.lab_json)
+    if not lab.get("implementations"):
+        raise HTTPException(status_code=409, detail="This domain has no sample implementations to package.")
+    project = await _run_ai(ai_service.generate_unit_project(student, subject, unit, lab))
+    unit.project_json = json.dumps(lab_project.add_docs(project, lab, unit.title))
+    unit.project_generated_at = datetime.utcnow()
+    await db.flush()
+    return _unit_out(unit)
+
+
+@router.get("/units/{unit_id}/project.zip")
+async def download_unit_project(
+    subject_id: int, unit_id: int,
+    student: Student = Depends(get_approved_student), db: AsyncSession = Depends(get_db)
+):
+    """The built project as a zip with a single top-level folder."""
+    _, unit = await _certification_unit(subject_id, unit_id, student, db)
+    if not unit.project_json:
+        raise HTTPException(status_code=404, detail="This project has not been built yet.")
+    project = json.loads(unit.project_json)
+    data = await asyncio.to_thread(lab_project.build_zip, project)
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{project["name"]}.zip"',
+                             "Cache-Control": "no-store"})

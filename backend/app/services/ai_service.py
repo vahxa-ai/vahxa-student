@@ -1159,3 +1159,172 @@ Rules:
             logger.warning("Lab response for %r unusable (attempt %d): %s: %s",
                            unit.title, attempt + 1, type(e).__name__, e)
     raise ValueError(f"lab response unusable: {last_error}")
+
+
+# ─── Certifications: downloadable, runnable lab project ─────────────────────
+
+_PROJECT_ATTEMPTS = 2
+
+
+async def generate_unit_project(student: Student, subject: Subject, unit: CurriculumUnit, lab: dict) -> dict:
+    """Turn a domain's sample implementations into a runnable project the learner can unzip and run:
+    {"name", "title", "summary", "files": [{"path", "content"}]} (docs/ added by lab_project.add_docs)."""
+    from app.services import lab_project
+
+    if not _vertex_configured():
+        raise AIUnavailableError("Project generation requires an AI model to be configured.")
+    impls = lab.get("implementations") or []
+    if not impls:
+        raise ValueError("this domain has no sample implementations to package")
+
+    samples = "\n\n".join(
+        f"### Sample {i}: {impl['title']} ({impl.get('language') or 'code'})\n{impl.get('description', '')}\n"
+        f"Notes: {impl.get('walkthrough', '')}\n```{impl.get('language', '')}\n{impl['code']}\n```"
+        for i, impl in enumerate(impls, 1)
+    )
+    arch = lab.get("architecture") or {}
+    prompt = f"""You are a senior engineer preparing a hands-on practice project for a professional studying for a
+certification. Package the sample implementations below into ONE small project they can download, unzip into a
+folder and run on their own computer by following the README — no other setup knowledge assumed.
+
+{_certification_context(student, subject)}
+Domain: {unit.title}
+{_objectives_block(unit)}
+Reference architecture: {arch.get('title') or '—'}
+{arch.get('description') or ''}
+
+SAMPLE IMPLEMENTATIONS
+{samples}
+
+Reply in EXACTLY this layout and nothing else: one ```json block, then every file as
+<<<FILE relative/path>>>
+file content, exactly as it should be saved
+<<<END FILE>>>
+
+```json
+{{"name": "short-kebab-case-folder-name", "title": "human-readable project title",
+  "summary": "2–3 sentences: what the project builds and which exam objectives it lets them practise"}}
+```
+
+Requirements:
+- Keep the samples' substance (fix any bugs you notice) and organise them into a sensible folder structure.
+- Prefer running locally and for free: local emulators or containers (e.g. Docker, LocalStack, Azurite,
+  Kind/minikube, Terraform plan/validate, an in-memory or SQLite database) where they let the learner exercise
+  the concepts. When something truly needs a cloud account, say so clearly, keep it within free tier where
+  possible, and provide a clean-up script so nothing keeps costing money.
+- README.md (required, first) with these sections:
+  1. What you will build — the scenario and the exam objectives it covers.
+  2. Prerequisites — every tool with the minimum version, a download link, and a command to check it is
+     installed (e.g. `python --version`). Mention accounts or credentials only if truly needed.
+  3. Quick start — exact copy-paste commands for Windows (PowerShell) AND macOS/Linux (bash), starting from
+     "open a terminal in the unzipped folder": create a virtual environment or install dependencies, configure
+     settings (copy .env.example to .env and what to fill in), run, and the output they should expect to see.
+  4. Project structure — one line per file explaining its role.
+  5. How it works — walk through the flow, tied to the certification concepts.
+  6. Experiment — 4–6 concrete changes to try (change a setting, break something on purpose, extend a
+     feature), each with what to observe and the concept it teaches.
+  7. Clean up — how to stop and remove everything that was created.
+  8. Troubleshooting — the 3–5 most likely errors and their fixes.
+  Also point to docs/ARCHITECTURE.md (diagram and components) and docs/EXERCISES.md (guided labs and exam
+  tips); those two files are added automatically — do not write them.
+- One-command runners in the project ROOT (not a sub-folder): run.sh (bash, `set -euo pipefail`) and run.ps1
+  (PowerShell) that check the prerequisites, install dependencies, start/deploy everything the demo needs and
+  finish by exercising it end to end so the learner sees it work. Add cleanup.sh/cleanup.ps1 in the root when
+  anything is created that should be removed. The two scripts must do the same steps.
+- It must actually work when run exactly as the README says:
+  * every command in the README and scripts refers to files that exist, at those exact paths;
+  * the README describes only what the scripts and code really do — never a step that no file performs;
+  * if code calls an API, queue, function or table, the scripts create or start it first;
+  * every library the code imports is in the dependency manifest;
+  * dependencies install inside the project, never globally: Python uses a .venv in the project folder
+    (run.ps1: `python -m venv .venv` then `.venv\Scripts\python.exe -m pip ...`; run.sh: `python3 -m venv .venv`
+    then `.venv/bin/python -m pip ...`), Node uses a local `npm install`, and clean-up removes them;
+  * local emulators get dummy credentials and endpoints set explicitly (e.g. AWS_ACCESS_KEY_ID=test and
+    --endpoint-url http://localhost:4566 for LocalStack), and scripts wait until a service is ready rather
+    than sleeping a fixed time.
+- Dependency manifests pinned to known-good versions (requirements.txt, package.json, go.mod, …), a
+  .gitignore, and a .env.example for any settings. NEVER include real secrets, keys or account ids; use clearly
+  marked placeholders like <your-bucket-name>.
+- Every file complete and runnable — no "..." or "rest of the code here". Comment the important lines.
+- Paths are relative, use forward slashes, letters/digits/._- only. At most 25 files.
+- Plain Markdown only: no LaTeX (write -> for arrows), no HTML."""
+
+    last_error: Exception = ValueError("no attempt made")
+    best: Optional[dict] = None
+    feedback = ""
+    for attempt in range(_PROJECT_ATTEMPTS):
+        text = await _call_llm(prompt + feedback, max_tokens=16000)
+        try:
+            project = lab_project.parse_project_response(text)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            last_error = e
+            logger.warning("Project response for %r unusable (attempt %d): %s: %s",
+                           unit.title, attempt + 1, type(e).__name__, e)
+            continue
+        if best is None or len(project["problems"]) < len(best["problems"]):
+            best = project
+        if not best["problems"]:
+            break
+        logger.warning("Project for %r has broken file references (attempt %d): %s",
+                       unit.title, attempt + 1, "; ".join(project["problems"]))
+        feedback = ("\n\nIMPORTANT — a previous version of this project could not run as written:\n- "
+                    + "\n- ".join(project["problems"])
+                    + "\nMake every path in the README and scripts match a file you actually include.")
+    if best is None:
+        raise ValueError(f"project response unusable: {last_error}")
+    best = await _review_project(subject, unit, best)
+    best.pop("problems", None)       # still usable: the README and samples are there even if a path is off
+    return best
+
+
+async def _review_project(subject: Subject, unit: CurriculumUnit, project: dict) -> dict:
+    """Second pass: an independent review for things that stop the project running as written, returning only
+    the corrected files. Any failure keeps the project as it was."""
+    from app.services import lab_project
+
+    listing = lab_project.format_files(project)
+    if len(listing) > 120_000:
+        return project
+    prompt = f"""You are reviewing a practice project for the {_cert_name(subject)} certification (domain:
+{unit.title}) before a learner downloads it. They will unzip it, open a terminal in the folder and follow
+README.md exactly, on Windows (PowerShell) or macOS/Linux (bash). Find everything that would make that fail or
+mislead them, and fix it.
+
+Check in particular:
+- Commands and paths inside container images and tools are correct for the image/tool versions used
+  (e.g. the sqlcmd path and flags in the current SQL Server image), and versions/tags exist.
+- Anything the code connects to (database, schema, table, bucket, queue, API, function) is created or started
+  by the scripts before it is used, and the scripts wait for it to be ready.
+- Every prerequisite the code needs on the learner's computer (runtimes, drivers, CLIs, Docker) is listed in the
+  README with a check command; every imported library is in the dependency manifest with a valid version.
+- Emulator credentials, keys and endpoints are the well-known, complete local-development values.
+- Dependencies are installed into a project-local .venv / node_modules, never globally.
+- run.sh and run.ps1 do the same steps; both work from the project root; PowerShell syntax is valid for
+  Windows PowerShell 5.1; bash scripts use `set -euo pipefail` and LF-only syntax.
+- The README's commands, file names and expected output match what the files really do.
+- No real secrets; clean-up removes everything that was created.
+
+PROJECT FILES
+{listing}
+
+Reply with ONLY the files that need changes, each complete (not a diff), in the same format:
+<<<FILE relative/path>>>
+full corrected content
+<<<END FILE>>>
+You may add a missing file the same way. If nothing needs to change, reply exactly: NO CHANGES"""
+    try:
+        text = await _call_llm(prompt, max_tokens=16000)
+    except (RuntimeError, OSError, AIUnavailableError) as e:
+        logger.warning("Project review for %r failed: %s", unit.title, e)
+        return project
+    if text.strip().upper().startswith("NO CHANGES"):
+        return project
+    updates = lab_project.parse_files(text)
+    if not updates:
+        return project
+    reviewed = lab_project.merge_files(project, updates)
+    if len(reviewed["problems"]) > len(project.get("problems") or []):
+        logger.warning("Project review for %r broke file references; keeping the original", unit.title)
+        return project
+    logger.info("Project review for %r updated %s", unit.title, [f["path"] for f in updates])
+    return reviewed

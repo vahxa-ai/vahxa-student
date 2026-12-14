@@ -219,6 +219,9 @@ class CurriculumUnit(Base):
     objectives_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     lab_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     lab_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Certifications: downloadable runnable project built from the lab's implementations (JSON with files)
+    project_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    project_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     subject: Mapped["Subject"] = relationship("Subject", back_populates="units")
 

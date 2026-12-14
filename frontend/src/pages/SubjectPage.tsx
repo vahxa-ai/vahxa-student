@@ -10,6 +10,7 @@ import { useAppStore } from "../store/appStore";
 import { subjectApi, curriculumApi, quizApi, sampleTestApi, apiErrorMessage } from "../services/api";
 import type { Subject, Curriculum, CurriculumUnit, PracticeQuestion, AttemptSummary, SampleTestList } from "../types";
 import { UnitLabPanel } from "../components/certification/UnitLabPanel";
+import { ProjectDownload } from "../components/certification/ProjectDownload";
 
 // ─── Practice questions ───────────────────────────────────────────────────────
 
@@ -742,7 +743,12 @@ export const SubjectPage: React.FC = () => {
                                   <button onClick={() => loadLab(unit)} className="text-xs font-medium text-teal-700 hover:underline">Try again</button>
                                 </div>
                               ) : unit.lab ? (
-                                <UnitLabPanel key={unit.lab_generated_at ?? ""} lab={unit.lab} />
+                                <>
+                                  {unit.lab.implementations.length > 0 && (
+                                    <ProjectDownload subjectId={subjectId} unit={unit} onUnit={replaceUnit} />
+                                  )}
+                                  <UnitLabPanel key={unit.lab_generated_at ?? ""} lab={unit.lab} />
+                                </>
                               ) : (
                                 <button onClick={() => loadLab(unit)} disabled={labLoadingId !== null}
                                   className="inline-flex items-center gap-1.5 bg-teal-600 text-white rounded-lg px-4 py-2 text-sm font-semibold hover:bg-teal-700 disabled:opacity-50">

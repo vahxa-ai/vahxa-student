@@ -151,6 +151,22 @@ export const curriculumApi = {
       .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/details`, null, { params: { force } })
       .then((r) => r.data),
   /** Certifications: architecture diagram, sample implementations, hands-on labs and exam tips. */
+  generateUnitProject: (subjectId: number, unitId: number, force = false) =>
+    api
+      .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/project`, null, { params: { force } })
+      .then((r) => r.data),
+  /** Fetch the built project zip and hand it to the browser as a download. */
+  downloadUnitProject: async (subjectId: number, unitId: number, fileName: string) => {
+    const r = await api.get<Blob>(`/subjects/${subjectId}/curriculum/units/${unitId}/project.zip`, { responseType: "blob" });
+    const url = URL.createObjectURL(r.data);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName.endsWith(".zip") ? fileName : `${fileName}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  },
   generateUnitLab: (subjectId: number, unitId: number, force = false) =>
     api
       .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/lab`, null, { params: { force } })

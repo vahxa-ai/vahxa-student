@@ -234,6 +234,18 @@ class UnitLab(BaseModel):
     exam_tips: list[str] = []
 
 
+class ProjectFileOut(BaseModel):
+    path: str
+    size: int                     # bytes
+
+
+class UnitProjectOut(BaseModel):
+    name: str                     # folder / zip name
+    title: str
+    summary: str = ""
+    files: list[ProjectFileOut] = []
+
+
 class CurriculumUnitOut(BaseModel):
     id: int
     position: int
@@ -246,6 +258,8 @@ class CurriculumUnitOut(BaseModel):
     quiz_size: Optional[int] = None                  # questions in the unit's quiz bank (answers never sent here)
     quiz_generated_at: Optional[datetime] = None
     objectives: Optional[list[str]] = None           # certifications: exam objectives in this domain
+    project: Optional[UnitProjectOut] = None         # certifications: downloadable project (file list only)
+    project_generated_at: Optional[datetime] = None
     lab: Optional[UnitLab] = None                    # certifications: architecture, implementations, labs
     lab_generated_at: Optional[datetime] = None
     from_library: bool = False       # served from the shared library on this request

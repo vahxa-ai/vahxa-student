@@ -98,6 +98,13 @@ export interface PracticeQuestion {
   difficulty: PracticeDifficulty;
 }
 
+export interface UnitProject {
+  name: string;
+  title: string;
+  summary: string;
+  files: { path: string; size: number }[];
+}
+
 export interface CurriculumUnit {
   id: number;
   position: number;
@@ -112,6 +119,8 @@ export interface CurriculumUnit {
   objectives: string[] | null;       // certifications: exam objectives in this domain
   lab: UnitLab | null;               // certifications: architecture, implementations, labs
   lab_generated_at: string | null;
+  project?: UnitProject | null;
+  project_generated_at?: string | null;
   from_library: boolean;
 }
 
