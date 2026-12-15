@@ -1,5 +1,6 @@
-"""Student sign-up: profile + parent contact → parental consent request."""
+"""Sign-up: profile (+ parent contact for under-18s → parental consent request) → admin approval."""
 from datetime import datetime, timedelta
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +10,8 @@ from app.db.database import get_db
 from app.models.models import User, Student, StudentStatus, ConsentStatus
 from app.schemas.schemas import OnboardingRequest, ParentContactUpdate, MeOut
 from app.services import email as email_service
-from app.services.accounts import build_me, create_consent_request, latest_consent, set_status
+from app.services.accounts import (build_me, create_consent_request, latest_consent, needs_parental_consent,
+                                   set_status)
 from app.services.auth import is_admin_email
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -18,7 +20,7 @@ _RESEND_COOLDOWN = timedelta(minutes=5)
 _EDITABLE = (None, StudentStatus.awaiting_consent)
 
 
-def _check_parent_email(parent_email: str, user: User) -> None:
+def _check_parent_email(parent_email: Optional[str], user: User) -> None:
     if parent_email == user.email:
         raise HTTPException(status_code=400, detail="Enter your parent's or guardian's email, not your own.")
 
@@ -43,13 +45,19 @@ async def complete_signup(payload: OnboardingRequest, user: User = Depends(get_c
         db.add(student)
 
     data = payload.model_dump()
-    for field in ("name", "age", "school", "grade", "county", "state", "country", "timezone",
-                  "parent_name", "parent_email"):
+    for field in ("name", "age", "profile_type", "occupation", "school", "grade", "county", "state",
+                  "country", "timezone", "parent_name", "parent_email"):
         setattr(student, field, data[field])
-    set_status(student, StudentStatus.awaiting_consent)
-    await db.flush()
 
-    await _send_consent(student, user, db)
+    if needs_parental_consent(student):
+        set_status(student, StudentStatus.awaiting_consent)
+        await db.flush()
+        await _send_consent(student, user, db)
+    else:
+        # 18+: no parental consent — straight to admin review
+        set_status(student, StudentStatus.awaiting_approval)
+        await db.flush()
+        await email_service.notify_admins_pending(student.name, user.email, adult=True)
     return await build_me(user, db)
 
 

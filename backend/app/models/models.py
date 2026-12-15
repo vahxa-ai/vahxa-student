@@ -89,6 +89,9 @@ class Student(Base):
     age: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     school: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     grade: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    # "student" or "professional" (NULL = student, for profiles made before this existed)
+    profile_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    occupation: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)   # professionals
     # Location — used to pick the curriculum standards (e.g. state standards, national board)
     county: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     state: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
@@ -171,6 +174,23 @@ class Subject(Base):
     # Shared-library category key; None = private (syllabus-based or incomplete profile)
     curriculum_library_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
+    # "certification" for a professional certification exam; NULL = a school subject
+    kind: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    provider: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)       # e.g. "AWS", "Microsoft"
+    exam_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)       # e.g. "SAA-C03"
+    # Uploaded certification specification / exam guide — text extracted on upload (the file isn't kept)
+    spec_filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    spec_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    spec_uploaded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    @property
+    def spec_chars(self) -> Optional[int]:
+        return len(self.spec_text) if self.spec_text else None
+
+    @property
+    def is_certification(self) -> bool:
+        return self.kind == "certification"
+
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     deadlines: Mapped[list["Deadline"]] = relationship("Deadline", back_populates="subject", cascade="all, delete-orphan")
@@ -194,6 +214,14 @@ class CurriculumUnit(Base):
     practice_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     quiz_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)   # MCQ bank: [{id, question, options, answer, explanation, difficulty}]
     quiz_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Certifications: the exam objectives this unit (domain) covers, and its hands-on material —
+    # {architecture: {title, description, mermaid, components}, implementations, labs, exam_tips}
+    objectives_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lab_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lab_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Certifications: downloadable runnable project built from the lab's implementations (JSON with files)
+    project_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    project_generated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     subject: Mapped["Subject"] = relationship("Subject", back_populates="units")
 
@@ -347,3 +375,13 @@ class CollegeRecommendation(Base):
     student_id: Mapped[int] = mapped_column(ForeignKey("student.id"), unique=True, nullable=False, index=True)
     content_json: Mapped[str] = mapped_column(Text, nullable=False)
     generated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class AppSetting(Base):
+    """Admin-controlled app-wide settings (e.g. the active AI model), one row per key."""
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_by: Mapped[Optional[str]] = mapped_column(String(320), nullable=True)

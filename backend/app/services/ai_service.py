@@ -1,18 +1,20 @@
 """
-AI plan generation and deadline reminders using Gemma 4 on Google Vertex AI.
+AI plan generation and deadline reminders using the admin-selected model (Gemma 4 or Claude).
 Falls back gracefully if Vertex AI credentials are not configured.
 """
 import asyncio
+import time as time_module
 import json
+import logging
 import re
 from datetime import date, datetime, time, timedelta
 from typing import Optional
 
-import httpx
-
 from app.core.config import settings
-from app.services import gcp
+from app.services import llm
 from app.models.models import Student, Activity, Subject, CurriculumUnit
+
+logger = logging.getLogger(__name__)
 
 
 def _format_time(t: Optional[time]) -> str:
@@ -45,53 +47,13 @@ def _describe_student(student: Student) -> str:
 
 
 def _vertex_configured() -> bool:
-    return gcp.load()
-
-
-def _chat_completions_url() -> str:
-    loc = settings.vertex_location
-    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
-    return f"https://{host}/v1/projects/{gcp.project_id()}/locations/{loc}/endpoints/openapi/chat/completions"
+    """True if any AI provider has credentials (name kept for existing callers)."""
+    return llm.configured()
 
 
 async def _call_llm(prompt: str, max_tokens: int = 2048) -> str:
-    """Call Gemma 4 on Vertex AI through its OpenAI-compatible Chat Completions endpoint."""
-    payload = {
-        "model": settings.vertex_model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You are a helpful student planning assistant. Generate well-organized, practical output using markdown.",
-            },
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.7,
-        "max_tokens": max_tokens,
-    }
-    last_error = ""
-    for attempt in range(_LLM_ATTEMPTS):
-        if attempt:
-            await asyncio.sleep(_LLM_BACKOFF_SECONDS * attempt)
-        headers = {"Authorization": f"Bearer {await gcp.access_token()}"}
-        try:
-            async with httpx.AsyncClient(timeout=180) as client:
-                response = await client.post(_chat_completions_url(), json=payload, headers=headers)
-        except httpx.TransportError as e:            # dropped connection, timeout, DNS…: retry
-            last_error = f"{type(e).__name__}: {e}"
-            continue
-        if response.status_code in _RETRYABLE_STATUS:  # rate limited / temporarily unavailable: retry
-            last_error = f"HTTP {response.status_code}"
-            continue
-        if response.is_error:
-            raise RuntimeError(f"Vertex AI request failed ({response.status_code}): {response.text[:500]}")
-        return response.json()["choices"][0]["message"]["content"]
-    # RuntimeError is mapped to a clean 502 by every AI route
-    raise RuntimeError(f"The AI service is temporarily unavailable — please try again. ({last_error})")
-
-
-_LLM_ATTEMPTS = 3
-_LLM_BACKOFF_SECONDS = 2
-_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+    """Send a prompt to the model the admin selected (Gemma or Claude); see app/services/llm.py."""
+    return await llm.complete(prompt, max_tokens)
 
 
 def _build_plan_prompt(
@@ -372,7 +334,30 @@ class AIUnavailableError(RuntimeError):
 _MAX_SYLLABUS_CHARS = 12000
 
 
+def _cert_name(subject: Subject) -> str:
+    parts = [subject.provider, subject.name]
+    name = " ".join(p for p in parts if p and p.lower() not in " ".join(parts[1:]).lower()) or subject.name
+    return f"{name} ({subject.exam_code})" if subject.exam_code else name
+
+
+def _certification_context(student: Student, subject: Subject) -> str:
+    lines = [
+        f"Certification: {_cert_name(subject)}",
+        f"Candidate: a working professional{f' ({student.occupation})' if student.occupation else ''} "
+        "preparing to pass this certification exam and to apply the skills on the job",
+        "Level: pitch everything at the level of the real exam, in its style (scenario-based where the exam is), "
+        "and keep it practical — real services, tools, commands and configuration, not school-level simplifications",
+    ]
+    if subject.exam_date:
+        lines.append(f"Exam date: {subject.exam_date.isoformat()}")
+    if subject.notes:
+        lines.append(f"Candidate's notes: {subject.notes}")
+    return "\n".join(lines)
+
+
 def _curriculum_context(student: Student, subject: Subject) -> str:
+    if subject.is_certification:
+        return _certification_context(student, subject)
     location = ", ".join(p for p in [student.county, student.state, student.country] if p)
     lines = [
         f"Subject: {subject.name}",
@@ -392,13 +377,121 @@ def _parse_json(text: str) -> dict:
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         raise ValueError("model response contained no JSON object")
-    return json.loads(text[start:end + 1])
+    return json.loads(text[start:end + 1], strict=False)   # strict=False: allow raw newlines inside strings
+
+
+_MAX_SPEC_OUTLINE_CHARS = 80_000    # spec text sent when laying out a certification's domains
+_MAX_SPEC_EXCERPT_CHARS = 8_000     # spec text sent with each domain's materials
+
+
+def _clean_objectives(raw) -> list[str]:
+    return [str(o).strip()[:300] for o in (raw or []) if str(o).strip()][:25]
+
+
+async def _certification_outline(student: Student, subject: Subject) -> dict:
+    spec = (subject.spec_text or "").strip()[:_MAX_SPEC_OUTLINE_CHARS]
+    if spec:
+        source_rules = f"""The candidate uploaded the certification's specification / exam guide below. It is the
+authority: use its domains (or sections) as the units, in its order, keeping its names and weightings, and list
+the objectives / skills it states for each one. Use your knowledge of the official exam only to fill gaps
+(e.g. a domain whose objectives the document doesn't spell out) — never contradict the document.
+
+--- CERTIFICATION SPECIFICATION ---
+{spec}
+--- END SPECIFICATION ---"""
+    else:
+        source_rules = """No specification was uploaded. Use the official, current exam guide / skills outline that the
+certification body publishes for this exam: its domains, their weightings and the objectives in each. If the exam
+has been retired or replaced, use the current version and name it in "framework"."""
+
+    prompt = f"""You are an expert certification trainer. Lay out the curriculum for this certification as its exam
+domains (one unit per domain or major section), in the official order.
+
+{_certification_context(student, subject)}
+
+{source_rules}
+
+Return ONLY a JSON object, no markdown, in exactly this shape:
+{{
+  "framework": "the exam guide / version this follows, e.g. 'AWS SAA-C03 exam guide'",
+  "units": [
+    {{
+      "title": "Domain 1: ...",
+      "overview": "1–2 sentences on what this domain covers, with its exam weighting if known (e.g. '30% of the exam')",
+      "objectives": ["each objective, task statement or skill measured in this domain"]
+    }}
+  ]
+}}
+Use 3–15 units. Keep titles concise. Give every objective the document (or official guide) lists."""
+
+    data = _parse_json(await _call_llm(prompt, max_tokens=6000))
+    units = [
+        {"title": str(u["title"]).strip()[:200], "overview": str(u.get("overview", "")).strip(),
+         "objectives": _clean_objectives(u.get("objectives"))}
+        for u in data.get("units", [])
+        if isinstance(u, dict) and str(u.get("title", "")).strip()
+    ]
+    if not units:
+        raise ValueError("model returned no units")
+    return {
+        "framework": str(data.get("framework") or "").strip()[:200] or None,
+        "source": "spec" if spec else "official",
+        "units": units,
+    }
+
+
+def _objectives_block(unit: CurriculumUnit) -> str:
+    objectives = json.loads(unit.objectives_json) if unit.objectives_json else []
+    if not objectives:
+        return ""
+    return "Exam objectives for this domain (cover ALL of them):\n" + "\n".join(f"  - {o}" for o in objectives)
+
+
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9+#.-]{2,}")
+_STOP = {"the", "and", "for", "with", "that", "this", "from", "into", "using", "use", "domain", "unit",
+         "describe", "identify", "explain", "understand", "knowledge", "skills", "able", "how", "what", "are"}
+
+
+def _spec_excerpt(subject: Subject, unit: CurriculumUnit) -> str:
+    """The parts of the uploaded spec most relevant to this unit (simple keyword overlap ranking)."""
+    spec = subject.spec_text or ""
+    if not spec:
+        return ""
+    query_text = " ".join([unit.title, unit.overview or "", " ".join(json.loads(unit.objectives_json or "[]"))])
+    terms = {w for w in _WORD_RE.findall(query_text.lower()) if w not in _STOP}
+    if not terms:
+        return ""
+    chunks = [c.strip() for c in re.split(r"\n\s*\n", spec) if c.strip()]
+    if len(chunks) < 3:   # no paragraph breaks (common in PDFs) — fall back to fixed windows
+        chunks = [spec[i:i + 1200] for i in range(0, len(spec), 1000)]
+    scored = []
+    for i, chunk in enumerate(chunks):
+        words = set(_WORD_RE.findall(chunk.lower()))
+        score = len(words & terms)
+        if score >= 2:
+            scored.append((score, i))
+    picked, total = [], 0
+    for _, i in sorted(scored, reverse=True):
+        if total + len(chunks[i]) > _MAX_SPEC_EXCERPT_CHARS:
+            continue
+        picked.append(i)
+        total += len(chunks[i])
+    if not picked:
+        return ""
+    excerpt = "\n\n".join(chunks[i] for i in sorted(picked))
+    return f"""Relevant extracts from the candidate's certification specification (stay consistent with it):
+--- SPEC EXTRACTS ---
+{excerpt}
+--- END EXTRACTS ---"""
 
 
 async def generate_curriculum_outline(student: Student, subject: Subject) -> dict:
-    """Return {"framework": str, "source": "syllabus"|"standards", "units": [{"title", "overview"}]}."""
+    """Return {"framework": str, "source": "syllabus"|"standards"|"spec"|"official",
+    "units": [{"title", "overview", "objectives"?}]}."""
     if not _vertex_configured():
         raise AIUnavailableError("Curriculum generation requires Vertex AI (Gemma 4) to be configured.")
+    if subject.is_certification:
+        return await _certification_outline(student, subject)
 
     syllabus = (subject.syllabus_text or "").strip()[:_MAX_SYLLABUS_CHARS]
     if syllabus:
@@ -453,7 +546,38 @@ async def generate_unit_details(
         raise AIUnavailableError("Curriculum generation requires Vertex AI (Gemma 4) to be configured.")
 
     outline = "\n".join(f"  {i + 1}. {t}" for i, t in enumerate(all_unit_titles))
-    prompt = f"""You are an expert teacher writing concise study notes for a student.
+    if subject.is_certification:
+        prompt = f"""You are an expert certification trainer writing study notes for a professional.
+
+{_certification_context(student, subject)}
+Exam guide: {subject.curriculum_framework or "not specified"}
+
+All exam domains (for context — cover ONLY the target domain, avoid repeating other domains):
+{outline}
+
+Target domain: {unit.title}
+Overview: {unit.overview or "—"}
+{_objectives_block(unit)}
+
+{_spec_excerpt(subject, unit)}
+
+Return ONLY a JSON object, no markdown, in exactly this shape:
+{{
+  "summary": "a clear 150–250 word overview of what this domain tests and how the pieces fit together",
+  "key_concepts": [
+    {{"name": "concept, service or technique", "explanation": "2–4 sentences: what it is, when to choose it over the alternatives, and the trade-offs the exam probes"}}
+  ],
+  "formulas": [
+    {{"name": "fact to memorise", "expression": "the limit, number, command, syntax, port or rule", "explanation": "when it matters / how the exam uses it"}}
+  ]
+}}
+Rules:
+- 6–12 key concepts that together cover every objective listed above.
+- "formulas" holds the key facts to memorise: quotas and limits, defaults, CLI commands or syntax, protocol
+  ports, formulas, decision rules. Plain text, no LaTeX. Use [] if the domain truly has none.
+- Be accurate and current; if something varies by version or region, say so."""
+    else:
+        prompt = f"""You are an expert teacher writing concise study notes for a student.
 
 {_curriculum_context(student, subject)}
 Curriculum: {subject.curriculum_framework or "not specified"}
@@ -481,7 +605,7 @@ Rules:
 - If the subject has no formulas (e.g. history, literature), return "formulas": [].
 - Pitch everything at the student's grade level."""
 
-    data = _parse_json(await _call_llm(prompt, max_tokens=3000))
+    data = _parse_json(await _call_llm(prompt, max_tokens=4500 if subject.is_certification else 3000))
     summary = str(data.get("summary") or "").strip()
     if not summary:
         raise ValueError("model returned no summary")
@@ -526,6 +650,7 @@ Formulas:
 Curriculum: {subject.curriculum_framework or "not specified"}
 Unit: {unit.title}
 Unit overview: {unit.overview or "—"}
+{_objectives_block(unit)}
 
 {notes}
 
@@ -600,6 +725,7 @@ async def generate_unit_quiz(
 Curriculum: {subject.curriculum_framework or "not specified"}
 Unit: {unit.title}
 Unit overview: {unit.overview or "—"}
+{_objectives_block(unit)}
 
 {_notes_block(details)}
 
@@ -629,7 +755,7 @@ Rules:
 - Work out every answer fully BEFORE writing the question. Each explanation must be a clean, final worked
   solution — no second-guessing, corrections or "let's re-check" — and every answer must be correct."""
 
-    data = _parse_json(await _call_llm(prompt, max_tokens=6000))
+    data = _parse_json(await _call_llm(prompt, max_tokens=8000))
     bank = []
     for i, q in enumerate(data.get("questions", [])):
         if not isinstance(q, dict):
@@ -680,9 +806,31 @@ _SELF_CORRECTION = re.compile(
 )
 
 
+_VERIFY_CHUNK = 5   # questions per checker call; the chunks run in parallel
+
+
 async def _verify_quiz(bank: list[dict]) -> list[dict]:
     """Independently re-solve every question (without the marked answers) and keep only those where the
-    solver agrees with the answer key. Catches wrong keys and questions with zero or several right options."""
+    solver agrees with the answer key. Catches wrong keys and questions with zero or several right options.
+    Small chunks run in parallel: much faster than one long call, and a chunk whose check fails only drops
+    its own questions instead of the whole bank."""
+    chunks = [bank[i:i + _VERIFY_CHUNK] for i in range(0, len(bank), _VERIFY_CHUNK)]
+    results = await asyncio.gather(*(_verify_chunk(c) for c in chunks), return_exceptions=True)
+    kept = []
+    for chunk, result in zip(chunks, results):
+        if isinstance(result, AIUnavailableError):
+            raise result
+        if isinstance(result, Exception):
+            logger.warning("Quiz verification chunk failed (%s: %s); dropping its %d questions",
+                           type(result).__name__, result, len(chunk))
+            continue
+        kept.extend(result)
+    if chunks and all(isinstance(r, Exception) for r in results):
+        raise results[0]       # nothing could be checked: report the real cause, not "0 questions passed"
+    return kept
+
+
+async def _verify_chunk(bank: list[dict]) -> list[dict]:
     if not bank:
         return bank
     listing = "\n\n".join(
@@ -700,7 +848,7 @@ than one option is correct.
 Return ONLY a JSON object, no markdown:
 {{"solutions": [{{"q": 0, "working": "brief working, including the check", "answer": index}}, ...]}}
 with one entry per question, in order."""
-    data = _parse_json(await _call_llm(prompt, max_tokens=250 * len(bank) + 500))
+    data = _parse_json(await _call_llm(prompt, max_tokens=400 * len(bank) + 500))
     solved = data.get("solutions", [])
     if not isinstance(solved, list) or len(solved) != len(bank):
         raise ValueError("quiz verification returned an unexpected number of answers")
@@ -776,6 +924,7 @@ async def generate_sample_test(
 Curriculum: {subject.curriculum_framework or "not specified"}
 Unit: {unit.title}
 Unit overview: {unit.overview or "—"}
+{_objectives_block(unit)}
 
 {_notes_block(details)}
 
@@ -870,3 +1019,506 @@ Rules:
         "total_marks": total,
         "sections": sections,
     }
+
+
+# ─── Certifications: architecture, implementations and hands-on labs ──────────
+#
+# Diagrams and code are returned as fenced blocks after the JSON, not inside it: Mermaid labels and code
+# (often JSON or quoted strings themselves) were regularly breaking the JSON when embedded as strings.
+
+_FENCE_RE = re.compile(r"```([^\n`]*)\n(.*?)\n?```", re.S)
+_IMPL_ID_RE = re.compile(r"\bimpl-(\d+)\b")
+_LAB_ATTEMPTS = 2
+
+
+def _clean_mermaid(source: str) -> str:
+    source = str(source or "").strip()
+    lines = source.splitlines()
+    if not lines or not re.match(r"^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram)\b", lines[0].strip()):
+        return ""
+    return source[:6000]
+
+
+def _text(value, limit: int = 4000) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _parse_lab_response(text: str) -> dict:
+    fences = _FENCE_RE.findall(text)
+    json_block = next((body for info, body in fences if info.strip().lower().startswith("json")), None)
+    data = _parse_json(json_block if json_block is not None else text.split("```mermaid")[0])
+    mermaid = next((body for info, body in fences if info.strip().lower() == "mermaid"), "")
+    code_by_id = {}
+    for info, body in fences:
+        m = _IMPL_ID_RE.search(info)
+        if m:
+            code_by_id[f"impl-{m.group(1)}"] = (info.split()[0] if info.split() else "", body.strip("\n"))
+
+    arch = data.get("architecture") if isinstance(data.get("architecture"), dict) else {}
+    architecture = {
+        "title": _text(arch.get("title"), 200),
+        "description": _text(arch.get("description")),
+        "mermaid": _clean_mermaid(mermaid),
+        "components": [
+            {"name": _text(c.get("name"), 200), "role": _text(c.get("role"), 1000)}
+            for c in arch.get("components", []) if isinstance(c, dict) and c.get("name")
+        ],
+    }
+    implementations = []
+    for n, impl in enumerate(i for i in data.get("implementations", []) if isinstance(i, dict)):
+        impl_id = _text(impl.get("id"), 20) or f"impl-{n + 1}"
+        fence_lang, code = code_by_id.get(impl_id, ("", ""))
+        code = code or _text(impl.get("code"), 20000)        # in case the model inlined it anyway
+        if not (_text(impl.get("title")) and code.strip()):
+            continue
+        implementations.append({
+            "title": _text(impl.get("title"), 200), "description": _text(impl.get("description"), 1000),
+            "language": (_text(impl.get("language"), 30) or fence_lang).lower(), "code": code[:20000],
+            "walkthrough": _text(impl.get("walkthrough")),
+        })
+    labs = [
+        {"title": _text(l.get("title"), 200), "goal": _text(l.get("goal"), 1000),
+         "steps": [_text(s, 2000) for s in l.get("steps", []) if _text(s)],
+         "verify": _text(l.get("verify"), 2000)}
+        for l in data.get("labs", []) if isinstance(l, dict) and _text(l.get("title"))
+    ]
+    tips = [_text(t, 1000) for t in data.get("exam_tips", []) if _text(t)]
+    if not (architecture["description"] or implementations or labs):
+        raise ValueError("model returned no lab content")
+    return {
+        "architecture": architecture if (architecture["description"] or architecture["mermaid"]) else None,
+        "implementations": implementations,
+        "labs": labs,
+        "exam_tips": tips,
+    }
+
+
+async def generate_unit_lab(
+    student: Student, subject: Subject, unit: CurriculumUnit, details: Optional[dict]
+) -> dict:
+    """Hands-on material for one certification domain:
+    {"architecture": {"title", "description", "mermaid", "components": [{"name", "role"}]},
+     "implementations": [{"title", "description", "language", "code", "walkthrough"}],
+     "labs": [{"title", "goal", "steps": [str], "verify"}],
+     "exam_tips": [str]}"""
+    if not _vertex_configured():
+        raise AIUnavailableError("Curriculum generation requires Vertex AI (Gemma 4) to be configured.")
+
+    prompt = f"""You are a senior practitioner and certification trainer. Help a professional master both the
+concepts and the hands-on implementation skills for one exam domain.
+
+{_certification_context(student, subject)}
+Exam guide: {subject.curriculum_framework or "not specified"}
+Domain: {unit.title}
+Overview: {unit.overview or "—"}
+{_objectives_block(unit)}
+
+{_notes_block(details)}
+
+{_spec_excerpt(subject, unit)}
+
+Reply in EXACTLY this layout: first one ```json block, then one ```mermaid block, then one code block per
+implementation. Nothing else.
+
+```json
+{{
+  "architecture": {{
+    "title": "name of a realistic reference architecture that exercises this domain",
+    "description": "120–200 words: the scenario, how requests/data flow, and the design decisions and trade-offs the exam tests",
+    "components": [{{"name": "component / service", "role": "what it does here and why it was chosen"}}]
+  }},
+  "implementations": [
+    {{
+      "id": "impl-1",
+      "title": "what this sample builds",
+      "description": "1–2 sentences: the objective(s) it demonstrates",
+      "language": "e.g. python, bash, terraform, yaml, json, sql, powershell, java",
+      "walkthrough": "how it works, how to run it, and what to change for production"
+    }}
+  ],
+  "labs": [
+    {{
+      "title": "hands-on exercise",
+      "goal": "what the learner will be able to do",
+      "steps": ["one concrete action per step — console clicks, CLI commands or code to write"],
+      "verify": "how to check it worked"
+    }}
+  ],
+  "exam_tips": ["how this domain is examined: keywords in scenarios, common traps, how to pick between similar options"]
+}}
+```
+
+```mermaid
+flowchart LR
+  A["Example label"] --> B["Another component"]
+```
+
+```python impl-1
+# the complete code for implementation impl-1 (use its real language after the ```)
+```
+
+Rules:
+- The JSON holds NO code and NO diagram — those go only in their own blocks below it. Inside JSON strings,
+  escape double quotes as \" and write newlines as \n.
+- Mermaid: a flowchart of the reference architecture, starting "flowchart LR" or "flowchart TD". Node ids are
+  short alphanumeric words; put every label in double quotes, e.g. LB["Load balancer"] --> APP["App servers"].
+  Use subgraph ... end for networks/tiers. No HTML, no styling directives, no semicolons.
+- 2–3 implementations, each with a matching code block whose first line is ```<language> <id> (e.g.
+  ```terraform impl-2). Use the tools and languages this certification actually uses (official SDKs, CLI,
+  infrastructure-as-code, config files or queries). Code must be correct, complete, commented and runnable; no
+  placeholders except clearly marked values like <your-bucket-name>. Never include real secrets.
+- 2–3 labs that build on each other, 5–10 steps each; prefer free-tier / local / sandbox options and include a
+  clean-up step when resources cost money.
+- 5–8 exam tips.
+- Cover the domain's objectives; be accurate and current."""
+
+    last_error: Exception = ValueError("no attempt made")
+    for attempt in range(_LAB_ATTEMPTS):
+        text = await _call_llm(prompt, max_tokens=8000)
+        try:
+            return _parse_lab_response(text)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            last_error = e
+            logger.warning("Lab response for %r unusable (attempt %d): %s: %s",
+                           unit.title, attempt + 1, type(e).__name__, e)
+    raise ValueError(f"lab response unusable: {last_error}")
+
+
+# ─── Certifications: downloadable, runnable lab project ─────────────────────
+
+_PROJECT_ATTEMPTS = 2
+# Cloud Run ends a request after 900 s: later retries and steps are skipped once the build has run this long
+_PROJECT_RETRY_UNTIL = 240        # seconds since start: retry the local project only before this
+_CLOUD_START_UNTIL = 480          # add AWS/GCP targets only if started before this (retry before 360)
+_REVIEW_START_UNTIL = 600         # review only if started before this
+
+
+async def generate_unit_project(student: Student, subject: Subject, unit: CurriculumUnit, lab: dict) -> dict:
+    """Turn a domain's sample implementations into a runnable project the learner can unzip and run:
+    {"name", "title", "summary", "files": [{"path", "content"}]} (docs/ added by lab_project.add_docs)."""
+    from app.services import lab_project
+
+    if not _vertex_configured():
+        raise AIUnavailableError("Project generation requires an AI model to be configured.")
+    impls = lab.get("implementations") or []
+    if not impls:
+        raise ValueError("this domain has no sample implementations to package")
+
+    samples = "\n\n".join(
+        f"### Sample {i}: {impl['title']} ({impl.get('language') or 'code'})\n{impl.get('description', '')}\n"
+        f"Notes: {impl.get('walkthrough', '')}\n```{impl.get('language', '')}\n{impl['code']}\n```"
+        for i, impl in enumerate(impls, 1)
+    )
+    arch = lab.get("architecture") or {}
+    prompt = f"""You are a senior engineer preparing a hands-on practice project for a professional studying for a
+certification. Package the sample implementations below into ONE small project they can download, unzip into a
+folder and run on their own computer by following the README — no other setup knowledge assumed.
+
+{_certification_context(student, subject)}
+Domain: {unit.title}
+{_objectives_block(unit)}
+Reference architecture: {arch.get('title') or '—'}
+{arch.get('description') or ''}
+
+SAMPLE IMPLEMENTATIONS
+{samples}
+
+Reply in EXACTLY this layout and nothing else: one ```json block, then every file as
+<<<FILE relative/path>>>
+file content, exactly as it should be saved
+<<<END FILE>>>
+
+```json
+{{"name": "short-kebab-case-folder-name", "title": "human-readable project title",
+  "summary": "2–3 sentences: what the project builds and which exam objectives it lets them practise"}}
+```
+
+Requirements:
+- Keep the samples' substance (fix any bugs you notice) and organise them into a sensible folder structure.
+- This step builds the LOCAL target. In a later step the same project gets AWS and Google Cloud targets that
+  are selected by configuration only, so design for that now:
+  * one setting CLOUD_PROVIDER=local|aws|gcp (in .env; local is the default);
+  * business logic is provider-neutral; anything that talks to a cloud service (storage, queue, database,
+    functions, secrets…) goes through a small module per provider, e.g. src/providers/local.py, chosen at
+    startup from CLOUD_PROVIDER — write only the local one now;
+  * every name, region and endpoint comes from configuration, never hard-coded.
+- Local must be free and need no cloud account: use emulators or containers (e.g. Docker, LocalStack,
+  Firebase/Pub/Sub/Datastore emulators, MinIO, Kind/minikube, an in-memory or SQLite database) or plain
+  in-process code where they let the learner exercise the concepts.
+- README.md (required, first) with these sections:
+  1. What you will build — the scenario and the exam objectives it covers.
+  2. Prerequisites — every tool with the minimum version, a download link, and a command to check it is
+     installed (e.g. `python --version`). Mention accounts or credentials only if truly needed.
+  3. Quick start (local) — exact copy-paste commands for Windows (PowerShell) AND macOS/Linux (bash), starting from
+     "open a terminal in the unzipped folder": create a virtual environment or install dependencies, configure
+     settings (copy .env.example to .env and what to fill in), run, and the output they should expect to see.
+  4. Project structure — one line per file explaining its role.
+  5. How it works — walk through the flow, tied to the certification concepts.
+  6. Experiment — 4–6 concrete changes to try (change a setting, break something on purpose, extend a
+     feature), each with what to observe and the concept it teaches.
+  7. Clean up — how to stop and remove everything that was created.
+  8. Troubleshooting — the 3–5 most likely errors and their fixes.
+  Also point to docs/ARCHITECTURE.md (diagram and components) and docs/EXERCISES.md (guided labs and exam
+  tips); those two files are added automatically — do not write them.
+- One-command runners in the project ROOT (not a sub-folder) that take the target as their first argument,
+  defaulting to local: run.sh (bash, `set -euo pipefail`; `./run.sh` or `./run.sh local`) and run.ps1
+  (PowerShell; `.\\run.ps1` or `.\\run.ps1 -Target local`). For local they check the prerequisites, install
+  dependencies, start everything the demo needs and finish by exercising it end to end so the learner sees it
+  work; for aws/gcp print "not set up yet" for now. cleanup.sh/cleanup.ps1 take the same argument. The bash
+  and PowerShell versions must do the same steps.
+- It must actually work when run exactly as the README says:
+  * every command in the README and scripts refers to files that exist, at those exact paths;
+  * a .env.example documents every setting (with CLOUD_PROVIDER=local) and the scripts create .env from it
+    when it is missing;
+  * the README describes only what the scripts and code really do — never a step that no file performs;
+  * if code calls an API, queue, function or table, the scripts create or start it first;
+  * every library the code imports is in the dependency manifest, under its real registry name;
+  * scripts stop at the first failure: bash via `set -euo pipefail`; PowerShell via
+    `$ErrorActionPreference = "Stop"` AND `if ($LASTEXITCODE -ne 0) {{ exit 1 }}` after every native command
+    (pip, npm, docker, terraform, aws, gcloud…), because PowerShell does not stop on native-command failures;
+  * dependencies install inside the project, never globally: Python uses a .venv in the project folder
+    (run.ps1: `python -m venv .venv` then `.venv\\Scripts\\python.exe -m pip ...`; run.sh: `python3 -m venv .venv`
+    then `.venv/bin/python -m pip ...`), Node uses a local `npm install`, and clean-up removes them;
+  * local emulators get dummy credentials and endpoints set explicitly (e.g. AWS_ACCESS_KEY_ID=test and
+    --endpoint-url http://localhost:4566 for LocalStack), and scripts wait until a service is ready rather
+    than sleeping a fixed time.
+- Dependency manifests pinned to known-good versions (requirements.txt, package.json, go.mod, …), a
+  .gitignore, and a .env.example for any settings. NEVER include real secrets, keys or account ids; use clearly
+  marked placeholders like <your-bucket-name>.
+- Every file complete and runnable — no "..." or "rest of the code here". Comment the important lines.
+- Paths are relative, use forward slashes, letters/digits/._- only. At most 25 files.
+- Plain Markdown only: no LaTeX (write -> for arrows), no HTML."""
+
+    started = time_module.monotonic()
+    elapsed = lambda: time_module.monotonic() - started
+    last_error: Exception = ValueError("no attempt made")
+    best: Optional[dict] = None
+    feedback = ""
+    for attempt in range(_PROJECT_ATTEMPTS):
+        if attempt and elapsed() > _PROJECT_RETRY_UNTIL:
+            logger.warning("Project for %r: no time left to retry (%.0fs)", unit.title, elapsed())
+            break
+        text = await _call_llm(prompt + feedback, max_tokens=16000)
+        try:
+            project = lab_project.parse_project_response(text)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            last_error = e
+            logger.warning("Project response for %r unusable (attempt %d): %s: %s",
+                           unit.title, attempt + 1, type(e).__name__, e)
+            continue
+        if best is None or len(project["problems"]) < len(best["problems"]):
+            best = project
+        if not best["problems"]:
+            break
+        logger.warning("Project for %r has broken file references (attempt %d): %s",
+                       unit.title, attempt + 1, "; ".join(project["problems"]))
+        feedback = ("\n\nIMPORTANT — a previous version of this project could not run as written:\n- "
+                    + "\n- ".join(project["problems"])
+                    + "\nMake every path in the README and scripts match a file you actually include.")
+    if best is None:
+        raise ValueError(f"project response unusable: {last_error}")
+    if elapsed() < _CLOUD_START_UNTIL:
+        best = await _add_cloud_targets(student, subject, unit, best, retry_until=lambda: elapsed() < _CLOUD_START_UNTIL - 120)
+    else:
+        logger.warning("Project for %r: skipping AWS/GCP targets, out of time (%.0fs)", unit.title, elapsed())
+    best["problems"] = list(best.get("problems") or []) + await lab_project.check_dependencies(best, pin=False)
+    if elapsed() < _REVIEW_START_UNTIL:
+        best = await _review_project(subject, unit, best)
+    else:
+        logger.warning("Project for %r: skipping review, out of time (%.0fs)", unit.title, elapsed())
+    remaining = await lab_project.check_dependencies(best, pin=True)    # pin to installable current releases
+    if remaining:
+        logger.warning("Project for %r still has dependency problems: %s", unit.title, remaining)
+    best.pop("problems", None)       # still usable: the README and samples are there even if a path is off
+    return best
+
+
+_CLOUD_ATTEMPTS = 2
+
+
+async def _add_cloud_targets(student: Student, subject: Subject, unit: CurriculumUnit, project: dict,
+                             retry_until=lambda: True) -> dict:
+    """Second step: make the same project deployable to AWS and Google Cloud by configuration (CLOUD_PROVIDER),
+    with per-cloud config templates, infrastructure, run/clean-up targets and full README instructions.
+    If this step fails the local project is still returned."""
+    from app.services import lab_project
+
+    listing = lab_project.format_files(project)
+    if len(listing) > 120_000:
+        return project
+    prompt = f"""You are a senior cloud engineer. Below is a working practice project for the
+{_cert_name(subject)} certification (domain: {unit.title}). It runs locally today. Extend it so the learner
+can ALSO run the same project on AWS and on Google Cloud (GCP) by changing configuration only — no code edits.
+
+{_certification_context(student, subject)}
+
+PROJECT FILES
+{listing}
+
+Add or change these:
+1. Provider modules next to the local one (e.g. src/providers/aws.py and src/providers/gcp.py) implementing
+   the same interface with the official SDKs (boto3 / google-cloud-* for Python, @aws-sdk/* / @google-cloud/*
+   for Node, …), chosen by CLOUD_PROVIDER=local|aws|gcp. Add the SDKs to the dependency manifest, pinned.
+   Import only the selected provider's module (lazily, inside the factory), so a local run never needs a
+   cloud SDK to import. Use each cloud's closest managed equivalent of what runs locally, and the service this certification
+   expects where it is that cloud's own exam.
+2. Configuration templates in the root: .env.aws.example and .env.gcp.example, every setting commented with
+   what it is and where to find the value (AWS_REGION, AWS_PROFILE, GCP_PROJECT_ID, GCP_REGION, a short
+   unique NAME_PREFIX used in every resource name, …). Credentials come from the CLI sign-in (AWS profile /
+   gcloud Application Default Credentials) — never keys in files.
+3. Infrastructure as code in infra/aws/ and infra/gcp/ (Terraform >= 1.6 with pinned providers, local
+   state, variables fed from the .env values via TF_VAR_*; outputs for anything the app needs), least-
+   privilege IAM, resources tagged/labelled with the prefix. If Terraform cannot express a step, use the CLI
+   in the scripts instead.
+4. run.sh / run.ps1 accept aws and gcp: check the CLI and Terraform are installed; check sign-in
+   (`aws sts get-caller-identity`; `gcloud auth list` and `gcloud auth application-default print-access-token`);
+   load the matching .env.<cloud> settings (copy from the template and stop with instructions if values are
+   still placeholders); enable required GCP APIs (`gcloud services enable …`); terraform init/apply; run the
+   demo against the cloud with CLOUD_PROVIDER set; print what was created and how to look at it in the console.
+   cleanup.sh / cleanup.ps1 aws|gcp run terraform destroy (and remove anything created outside Terraform).
+   Keep the local target working exactly as before. bash and PowerShell versions do the same steps.
+5. README.cloud.md — do NOT return README.md (the server merges this file into it). It must contain exactly
+   these sections, as "## " headings in this order, written in full for a learner who has never used the
+   cloud before:
+   ## Choose where to run
+     A table of Local / AWS / Google Cloud: what you need, rough cost with free-tier notes, time to set up,
+     and the exact command on Windows and macOS/Linux.
+   ## Service mapping
+     A table: each concept/component -> local emulator -> AWS service -> GCP service, plus a note on the
+     differences the exam cares about.
+   ## Run on AWS
+     Numbered steps, each with exact commands for Windows PowerShell AND macOS/Linux bash:
+     1. Account and billing — sign up / use a sandbox, stay in free tier, create a budget alert (how).
+     2. Install and check the AWS CLI v2 and Terraform — download links and `aws --version`,
+        `terraform -version`.
+     3. Sign in — `aws configure` (access keys for a lab IAM user) or `aws configure sso` + `aws sso login`;
+        check with `aws sts get-caller-identity`.
+     4. Permissions — the IAM managed policies or actions the deploying identity needs.
+     5. Configure — copy .env.aws.example to .env.aws (both shells) and a table of every value: meaning,
+        example, where to find it.
+     6. Deploy and run — `./run.sh aws` / `.\\run.ps1 -Target aws`, what each stage does, the expected output.
+     7. Verify — what to open in the AWS console and what you should see; a CLI command to check.
+     8. Experiment on AWS — 2–3 things to try in the cloud.
+     9. Clean up — `./cleanup.sh aws` / `.\\cleanup.ps1 -Target aws`, then how to confirm nothing is left and
+        billing has stopped.
+     10. Troubleshooting — the most likely AWS errors (credentials, permissions, region, quotas) and fixes.
+   ## Run on Google Cloud
+     The same ten steps for GCP: project + billing + budget alert; install and check the gcloud CLI and
+     Terraform; `gcloud auth login`, `gcloud auth application-default login`,
+     `gcloud config set project <your-project-id>`; the IAM roles needed; the APIs the scripts enable;
+     .env.gcp values table; `./run.sh gcp` / `.\\run.ps1 -Target gcp`; verify in the console; experiment;
+     `./cleanup.sh gcp` / `.\\cleanup.ps1 -Target gcp` and confirming nothing is left (deleting the project
+     is the surest way); troubleshooting (APIs not enabled, ADC missing, billing, org policies).
+   ## Cloud files
+     One line per file you added for the cloud targets.
+6. Return ALL FOUR runner scripts in full — run.sh, run.ps1, cleanup.sh, cleanup.ps1 — each handling
+   local, aws and gcp.
+
+Rules: every command must work from the project root on Windows PowerShell 5.1 and bash; every path you
+mention must be a file you include; no real secrets, account ids or project ids — use placeholders like
+<your-project-id>; resource names include NAME_PREFIX so they never clash; free-tier-friendly sizes. At most
+40 files in the whole project. Plain Markdown, no LaTeX or HTML.
+
+Reply with ONLY the files you add or change, each complete (not a diff):
+<<<FILE relative/path>>>
+full content
+<<<END FILE>>>"""
+    for attempt in range(_CLOUD_ATTEMPTS):
+        if attempt and not retry_until():
+            logger.warning("Cloud targets for %r: no time left to retry", unit.title)
+            break
+        try:
+            text = await _call_llm(prompt, max_tokens=20000)
+        except (RuntimeError, OSError, AIUnavailableError) as e:
+            logger.warning("Cloud targets for %r failed: %s", unit.title, e)
+            return project
+        updates = [f for f in lab_project.parse_files(text) if f["path"].lower() != "readme.md"]
+        cloud_md = next((f for f in updates if f["path"] == lab_project.CLOUD_README), None)
+        content = cloud_md["content"].lower() if cloud_md else ""
+        if not cloud_md or "## run on aws" not in content or "## run on google cloud" not in content \
+                or len(content) < 2500:
+            logger.warning("Cloud targets for %r returned no usable README.cloud.md (attempt %d)",
+                           unit.title, attempt + 1)
+            continue
+        updates = [f for f in updates if f is not cloud_md]
+        readme = next(f for f in project["files"] if f["path"].lower() == "readme.md")
+        updates.append({"path": readme["path"],
+                        "content": lab_project.compose_readme(readme["content"], cloud_md["content"])})
+        extended = lab_project.merge_files(project, updates)
+        logger.info("Cloud targets for %r added/changed %s; reference problems: %s",
+                    unit.title, [f["path"] for f in updates], extended["problems"])
+        return extended
+    return project
+
+
+async def _review_project(subject: Subject, unit: CurriculumUnit, project: dict) -> dict:
+    """Second pass: an independent review for things that stop the project running as written, returning only
+    the corrected files. Any failure keeps the project as it was."""
+    from app.services import lab_project
+
+    listing = lab_project.format_files(project)
+    if len(listing) > 160_000:
+        return project
+    known = ""
+    if project.get("problems"):
+        known = "\nKNOWN PROBLEMS — fix these first:\n- " + "\n- ".join(project["problems"]) + "\n"
+    prompt = f"""You are reviewing a practice project for the {_cert_name(subject)} certification (domain:
+{unit.title}) before a learner downloads it. They will unzip it, open a terminal in the folder and follow
+README.md exactly, on Windows (PowerShell) or macOS/Linux (bash). Find everything that would make that fail or
+mislead them, and fix it.
+
+Check in particular:
+- Commands and paths inside container images and tools are correct for the image/tool versions used
+  (e.g. the sqlcmd path and flags in the current SQL Server image), and versions/tags exist.
+- Anything the code connects to (database, schema, table, bucket, queue, API, function) is created or started
+  by the scripts before it is used, and the scripts wait for it to be ready.
+- Every prerequisite the code needs on the learner's computer (runtimes, drivers, CLIs, Docker) is listed in the
+  README with a check command; every imported library is in the dependency manifest with a valid version.
+- Emulator credentials, keys and endpoints are the well-known, complete local-development values.
+- Dependencies are installed into a project-local .venv / node_modules, never globally, under their real
+  registry names.
+- Scripts stop at the first failure: PowerShell checks `$LASTEXITCODE` after every native command.
+- The local target needs no cloud account. The aws and gcp targets: the README gives complete instructions
+  (account, CLI install, sign-in, IAM roles, config values, deploy, verify, clean up); the scripts check
+  sign-in, load .env.aws / .env.gcp, enable required GCP APIs, and terraform apply/destroy with variables that
+  match what the .tf files declare; provider modules use the right SDK calls; resource names use NAME_PREFIX;
+  clean-up removes every cloud resource that was created.
+- run.sh and run.ps1 do the same steps; both work from the project root; PowerShell syntax is valid for
+  Windows PowerShell 5.1; bash scripts use `set -euo pipefail` and LF-only syntax.
+- The README's commands, file names and expected output match what the files really do — in particular every
+  cloud service the README says is created or tells the learner to check is really created by infra/aws,
+  infra/gcp or the scripts, and used by the provider modules (fix the README or add the resource).
+- Terraform files are valid HCL: every variable the scripts pass (TF_VAR_*) is declared, providers pinned.
+- No real secrets; clean-up removes everything that was created.
+
+{known}
+PROJECT FILES
+{listing}
+
+Reply with ONLY the files that need changes, each complete (not a diff), in the same format:
+<<<FILE relative/path>>>
+full corrected content
+<<<END FILE>>>
+You may add a missing file the same way. If you change README.md, return it COMPLETE: keep every section and
+all the detail, and only correct or add. If nothing needs to change, reply exactly: NO CHANGES"""
+    try:
+        text = await _call_llm(prompt, max_tokens=20000)
+    except (RuntimeError, OSError, AIUnavailableError) as e:
+        logger.warning("Project review for %r failed: %s", unit.title, e)
+        return project
+    if text.strip().upper().startswith("NO CHANGES"):
+        return project
+    updates = lab_project.parse_files(text)
+    old_readme = next((f for f in project["files"] if f["path"].lower() == "readme.md"), None)
+    for f in list(updates):
+        if old_readme and f["path"].lower() == "readme.md" and lab_project.readme_shrank(old_readme["content"], f["content"]):
+            logger.warning("Project review for %r shortened README.md; keeping the original README", unit.title)
+            updates.remove(f)
+    if not updates:
+        return project
+    reviewed = lab_project.merge_files(project, updates)
+    if len(reviewed["problems"]) > len(project.get("problems") or []):
+        logger.warning("Project review for %r broke file references; keeping the original", unit.title)
+        return project
+    logger.info("Project review for %r updated %s", unit.title, [f["path"] for f in updates])
+    return reviewed

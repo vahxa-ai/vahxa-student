@@ -11,6 +11,9 @@ import type {
   ConsentInfo,
   ParentChild,
   AdminStudent,
+  AIEffort,
+  AIModelSettings,
+  AIModelTestResult,
   StudentStatus,
   Attempt,
   AttemptQuestion,
@@ -56,9 +59,10 @@ export const authApi = {
 };
 
 export interface SignupInput {
-  name: string; age?: number | null; school?: string | null; grade?: string | null;
+  name: string; age: number; profile_type: "student" | "professional"; occupation?: string | null;
+  school?: string | null; grade?: string | null;
   county?: string | null; state?: string | null; country?: string | null;
-  parent_name: string; parent_email: string;
+  parent_name?: string | null; parent_email?: string | null;
 }
 
 export const onboardingApi = {
@@ -88,6 +92,11 @@ export const adminApi = {
     api.get<AdminStudent[]>("/admin/students", { params: status ? { status } : {} }).then((r) => r.data),
   act: (studentId: number, action: AdminAction, note?: string) =>
     api.post<AdminStudent>(`/admin/students/${studentId}/${action}`, { note: note || null }).then((r) => r.data),
+  aiModel: () => api.get<AIModelSettings>("/admin/ai-model").then((r) => r.data),
+  setAiModel: (modelId: string, effort: AIEffort) =>
+    api.put<AIModelSettings>("/admin/ai-model", { model_id: modelId, effort }).then((r) => r.data),
+  testAiModel: (modelId: string, effort: AIEffort) =>
+    api.post<AIModelTestResult>("/admin/ai-model/test", { model_id: modelId, effort }, { timeout: 120_000 }).then((r) => r.data),
 };
 
 export type StudentProfileInput = Partial<Omit<Student, "id" | "created_at">> & { name: string };
@@ -117,6 +126,15 @@ export const subjectApi = {
   update: (subjectId: number, data: Partial<Subject>) =>
     api.patch<Subject>(`/subjects/${subjectId}`, data).then((r) => r.data),
   delete: (subjectId: number) => api.delete(`/subjects/${subjectId}`),
+  /** Certifications: upload the specification / exam guide (PDF, .docx, .txt, .md). */
+  uploadSpec: (subjectId: number, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return api.post<Subject>(`/subjects/${subjectId}/spec`, form, {
+      headers: { "Content-Type": "multipart/form-data" }, timeout: 120_000,
+    }).then((r) => r.data);
+  },
+  removeSpec: (subjectId: number) => api.delete<Subject>(`/subjects/${subjectId}/spec`).then((r) => r.data),
 };
 
 // --- Curriculum (per subject) ---
@@ -131,6 +149,34 @@ export const curriculumApi = {
   generateUnitDetails: (subjectId: number, unitId: number, force = false) =>
     api
       .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/details`, null, { params: { force } })
+      .then((r) => r.data),
+  /** Certifications: architecture diagram, sample implementations, hands-on labs and exam tips. */
+  /** Builds take minutes: the server streams keep-alive spaces, then the unit or {"error"} (status already 200). */
+  generateUnitProject: (subjectId: number, unitId: number, force = false) =>
+    api
+      .post<CurriculumUnit | { error: string }>(`/subjects/${subjectId}/curriculum/units/${unitId}/project`, null, {
+        params: { force },
+      })
+      .then((r) => {
+        const data = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+        if (data && "error" in data) throw Object.assign(new Error(data.error), { response: { data: { detail: data.error } } });
+        return data as CurriculumUnit;
+      }),
+  /** Fetch the built project zip and hand it to the browser as a download. */
+  downloadUnitProject: async (subjectId: number, unitId: number, fileName: string) => {
+    const r = await api.get<Blob>(`/subjects/${subjectId}/curriculum/units/${unitId}/project.zip`, { responseType: "blob" });
+    const url = URL.createObjectURL(r.data);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName.endsWith(".zip") ? fileName : `${fileName}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  },
+  generateUnitLab: (subjectId: number, unitId: number, force = false) =>
+    api
+      .post<CurriculumUnit>(`/subjects/${subjectId}/curriculum/units/${unitId}/lab`, null, { params: { force } })
       .then((r) => r.data),
   generateUnitPractice: (subjectId: number, unitId: number, force = false) =>
     api

@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   GraduationCap, Sparkles, Loader2, BookOpen,
-  Pencil, Trash2, Check, Plus, X, Bell, Calendar,
-  AlertTriangle, Clock, ChevronDown, ChevronRight,
+  Pencil, Trash2, Check, Plus, Bell, Calendar,
+  ChevronDown, ChevronRight,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -98,6 +98,8 @@ export const StudyPlannerPage: React.FC = () => {
   }, []);
 
   const today = new Date(); today.setHours(0,0,0,0);
+  // Certifications have their own page; they still show up for deadlines and the AI schedule
+  const schoolSubjects = subjects.filter((s) => s.kind !== "certification");
 
   // ── Subjects CRUD ─────────────────────────────────────────────────────────
 
@@ -228,8 +230,8 @@ export const StudyPlannerPage: React.FC = () => {
             <h2 className="text-sm font-semibold text-gray-700">
               Subjects
             </h2>
-            {subjects.length > 0 && (
-              <span className="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full font-medium">{subjects.length}</span>
+            {schoolSubjects.length > 0 && (
+              <span className="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full font-medium">{schoolSubjects.length}</span>
             )}
           </div>
           <button
@@ -241,9 +243,9 @@ export const StudyPlannerPage: React.FC = () => {
         </div>
 
         <div className="px-5 py-3">
-          {subjects.length > 0 ? (
+          {schoolSubjects.length > 0 ? (
             <div className="space-y-2 mb-3">
-              {subjects.map((sub) => (
+              {schoolSubjects.map((sub) => (
                 <div key={sub.id} className="flex items-center gap-3 border border-gray-200 rounded-lg px-3 py-2.5 hover:border-indigo-300 hover:bg-indigo-50/30 transition-colors">
                   <Link to={`/study-planner/subjects/${sub.id}`} className="flex-1 min-w-0 group" title="View curriculum">
                     <div className="flex items-center gap-2 flex-wrap">

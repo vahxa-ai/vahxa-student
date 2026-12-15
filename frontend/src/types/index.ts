@@ -4,6 +4,11 @@ export type RecurrenceType = "none" | "daily" | "weekly" | "monthly";
 export type StudentStatus = "awaiting_consent" | "awaiting_approval" | "approved" | "rejected" | "suspended";
 export type ConsentStatus = "pending" | "granted" | "revoked" | "superseded";
 
+export type ProfileType = "student" | "professional";
+
+/** At this age and over, no parental consent is needed. */
+export const ADULT_AGE = 18;
+
 export interface Student {
   id: number;
   status: StudentStatus | null;
@@ -14,6 +19,8 @@ export interface Student {
   age: number | null;
   school: string | null;
   grade: string | null;
+  profile_type: ProfileType | null;
+  occupation: string | null;
   county: string | null;
   state: string | null;
   country: string | null;
@@ -52,9 +59,18 @@ export interface Subject {
   notes: string | null;
   syllabus_text: string | null;
   curriculum_framework: string | null;
-  curriculum_source: "syllabus" | "standards" | null;
+  curriculum_source: CurriculumSource | null;
   curriculum_generated_at: string | null;
+  kind: "subject" | "certification" | null;
+  provider: string | null;            // certifications, e.g. "AWS"
+  exam_code: string | null;           // certifications, e.g. "SAA-C03"
+  spec_filename: string | null;       // uploaded certification specification
+  spec_uploaded_at: string | null;
+  spec_chars: number | null;
 }
+
+/** syllabus / standards: school subjects. spec / official: certifications (uploaded spec, or the official exam guide). */
+export type CurriculumSource = "syllabus" | "standards" | "spec" | "official";
 
 export interface KeyConcept {
   name: string;
@@ -82,6 +98,13 @@ export interface PracticeQuestion {
   difficulty: PracticeDifficulty;
 }
 
+export interface UnitProject {
+  name: string;
+  title: string;
+  summary: string;
+  files: { path: string; size: number }[];
+}
+
 export interface CurriculumUnit {
   id: number;
   position: number;
@@ -93,13 +116,30 @@ export interface CurriculumUnit {
   practice_generated_at: string | null;
   quiz_size: number | null;          // questions in the unit's quiz bank
   quiz_generated_at: string | null;
+  objectives: string[] | null;       // certifications: exam objectives in this domain
+  lab: UnitLab | null;               // certifications: architecture, implementations, labs
+  lab_generated_at: string | null;
+  project?: UnitProject | null;
+  project_generated_at?: string | null;
   from_library: boolean;
+}
+
+export interface UnitLab {
+  architecture: {
+    title: string;
+    description: string;
+    mermaid: string;                 // Mermaid flowchart source
+    components: { name: string; role: string }[];
+  } | null;
+  implementations: { title: string; description: string; language: string; code: string; walkthrough: string }[];
+  labs: { title: string; goal: string; steps: string[]; verify: string }[];
+  exam_tips: string[];
 }
 
 export interface Curriculum {
   subject_id: number;
   framework: string | null;
-  source: "syllabus" | "standards" | null;
+  source: CurriculumSource | null;
   generated_at: string | null;
   shared: boolean;          // linked to the shared library for this student's category
   from_library: boolean;    // loaded from the shared library on this request (no AI call)
@@ -189,6 +229,9 @@ export interface AdminStudent {
   age: number | null;
   grade: string | null;
   school: string | null;
+  profile_type: ProfileType | null;
+  occupation: string | null;
+  consent_required: boolean;
   location: string;
   status: StudentStatus | null;
   status_note: string | null;
@@ -467,4 +510,33 @@ export interface Recommendations {
   next_steps: string[];
   removed_by_check: number;
   generated_at: string;
+}
+
+export type AIProvider = "gemma" | "claude-vertex" | "claude-api";
+export type AIEffort = "low" | "medium" | "high";
+
+export interface AIModelOption {
+  id: string;
+  label: string;
+  provider: AIProvider;
+  model: string;
+  description: string;
+  available: boolean;
+  unavailable_reason: string | null;
+}
+
+export interface AIModelSettings {
+  active: string;
+  effort: AIEffort;
+  efforts: AIEffort[];
+  updated_at: string | null;
+  updated_by: string | null;
+  options: AIModelOption[];
+}
+
+export interface AIModelTestResult {
+  ok: boolean;
+  latency_ms: number | null;
+  reply: string | null;
+  error: string | null;
 }

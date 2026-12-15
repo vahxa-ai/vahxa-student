@@ -3,7 +3,7 @@ from typing import Optional, Union
 from pydantic import BaseModel, Field
 import re
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 
 from app.models.models import (
     ActivityType, RecurrenceType, SubjectDifficulty, HomeworkFrequency, DeadlineType,
@@ -39,6 +39,7 @@ class StudentUpdate(BaseModel):
     age: Optional[int] = None
     school: Optional[str] = None
     grade: Optional[str] = None
+    occupation: Optional[str] = Field(default=None, max_length=100)
     county: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None
@@ -56,6 +57,8 @@ class StudentOut(BaseModel):
     age: Optional[int]
     school: Optional[str]
     grade: Optional[str]
+    profile_type: Optional[str] = None
+    occupation: Optional[str] = None
     county: Optional[str]
     state: Optional[str]
     country: Optional[str]
@@ -127,6 +130,9 @@ class SubjectCreate(BaseModel):
     exam_date: Optional[date] = None
     notes: Optional[str] = None
     syllabus_text: Optional[str] = None
+    kind: Optional[str] = Field(default=None, pattern="^(subject|certification)$")
+    provider: Optional[str] = Field(default=None, max_length=100)
+    exam_code: Optional[str] = Field(default=None, max_length=50)
 
 
 class SubjectUpdate(BaseModel):
@@ -139,6 +145,8 @@ class SubjectUpdate(BaseModel):
     exam_date: Optional[date] = None
     notes: Optional[str] = None
     syllabus_text: Optional[str] = None
+    provider: Optional[str] = Field(default=None, max_length=100)
+    exam_code: Optional[str] = Field(default=None, max_length=50)
 
 
 class SubjectOut(BaseModel):
@@ -155,6 +163,12 @@ class SubjectOut(BaseModel):
     curriculum_framework: Optional[str]
     curriculum_source: Optional[str]
     curriculum_generated_at: Optional[datetime]
+    kind: Optional[str] = None
+    provider: Optional[str] = None
+    exam_code: Optional[str] = None
+    spec_filename: Optional[str] = None
+    spec_uploaded_at: Optional[datetime] = None
+    spec_chars: Optional[int] = None          # length of the extracted text (the text itself isn't sent)
 
     class Config:
         from_attributes = True
@@ -186,6 +200,52 @@ class PracticeQuestion(BaseModel):
     difficulty: str = "medium"       # easy | medium | hard
 
 
+class ArchitectureComponent(BaseModel):
+    name: str
+    role: str = ""
+
+
+class Architecture(BaseModel):
+    title: str = ""
+    description: str = ""
+    mermaid: str = ""                # Mermaid flowchart source, rendered in the browser
+    components: list[ArchitectureComponent] = []
+
+
+class Implementation(BaseModel):
+    title: str
+    description: str = ""
+    language: str = ""
+    code: str
+    walkthrough: str = ""
+
+
+class HandsOnLab(BaseModel):
+    title: str
+    goal: str = ""
+    steps: list[str] = []
+    verify: str = ""
+
+
+class UnitLab(BaseModel):
+    architecture: Optional[Architecture] = None
+    implementations: list[Implementation] = []
+    labs: list[HandsOnLab] = []
+    exam_tips: list[str] = []
+
+
+class ProjectFileOut(BaseModel):
+    path: str
+    size: int                     # bytes
+
+
+class UnitProjectOut(BaseModel):
+    name: str                     # folder / zip name
+    title: str
+    summary: str = ""
+    files: list[ProjectFileOut] = []
+
+
 class CurriculumUnitOut(BaseModel):
     id: int
     position: int
@@ -197,13 +257,18 @@ class CurriculumUnitOut(BaseModel):
     practice_generated_at: Optional[datetime] = None
     quiz_size: Optional[int] = None                  # questions in the unit's quiz bank (answers never sent here)
     quiz_generated_at: Optional[datetime] = None
+    objectives: Optional[list[str]] = None           # certifications: exam objectives in this domain
+    project: Optional[UnitProjectOut] = None         # certifications: downloadable project (file list only)
+    project_generated_at: Optional[datetime] = None
+    lab: Optional[UnitLab] = None                    # certifications: architecture, implementations, labs
+    lab_generated_at: Optional[datetime] = None
     from_library: bool = False       # served from the shared library on this request
 
 
 class CurriculumOut(BaseModel):
     subject_id: int
     framework: Optional[str]
-    source: Optional[str]            # "syllabus" | "standards"
+    source: Optional[str]            # "syllabus" | "standards" | certifications: "spec" | "official"
     generated_at: Optional[datetime]
     shared: bool = False             # linked to the shared library for this student's category
     from_library: bool = False       # loaded from the shared library on this request (no AI call)
@@ -298,22 +363,39 @@ class AuthConfigOut(BaseModel):
     consent_version: str
 
 
+ADULT_AGE = 18   # at this age and over, no parental consent is needed
+
+
 class OnboardingRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    age: Optional[int] = Field(default=None, ge=3, le=25)
+    age: int = Field(ge=5, le=100)
+    profile_type: str = Field(default="student", pattern="^(student|professional)$")
+    occupation: Optional[str] = Field(default=None, max_length=100)
     school: Optional[str] = Field(default=None, max_length=200)
     grade: Optional[str] = Field(default=None, max_length=20)
     county: Optional[str] = Field(default=None, max_length=100)
     state: Optional[str] = Field(default=None, max_length=100)
     country: Optional[str] = Field(default=None, max_length=100)
     timezone: str = "America/New_York"
-    parent_name: str = Field(min_length=1, max_length=200)
-    parent_email: str
+    # required only for under-18s
+    parent_name: Optional[str] = Field(default=None, max_length=200)
+    parent_email: Optional[str] = None
 
     @field_validator("parent_email")
     @classmethod
-    def _email(cls, v: str) -> str:
-        return _clean_email(v)
+    def _email(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_email(v) if v and v.strip() else None
+
+    @model_validator(mode="after")
+    def _check(self) -> "OnboardingRequest":
+        if self.profile_type == "professional" and not (self.occupation or "").strip():
+            raise ValueError("Please enter your occupation.")
+        if self.age < ADULT_AGE:
+            if not (self.parent_name or "").strip() or not self.parent_email:
+                raise ValueError("Under 18s need a parent or guardian's name and Gmail.")
+        else:
+            self.parent_name = self.parent_email = None
+        return self
 
 
 class ParentContactUpdate(BaseModel):
@@ -375,6 +457,9 @@ class AdminStudentOut(BaseModel):
     age: Optional[int]
     grade: Optional[str]
     school: Optional[str]
+    profile_type: Optional[str] = None
+    occupation: Optional[str] = None
+    consent_required: bool = True
     location: str
     status: Optional[StudentStatus]
     status_note: Optional[str]
@@ -733,3 +818,41 @@ class RecommendationsOut(BaseModel):
     next_steps: list[str] = []
     removed_by_check: int = 0                # recommendations dropped by the fact-check
     generated_at: datetime
+
+
+# ─── Admin: AI model ─────────────────────────────────────────────────────────
+
+class AIModelOptionOut(BaseModel):
+    id: str
+    label: str
+    provider: str                 # gemma | claude-vertex | claude-api
+    model: str
+    description: str
+    available: bool
+    unavailable_reason: Optional[str] = None
+
+
+class AIModelSettingsOut(BaseModel):
+    active: str
+    effort: str                   # low | medium | high (Claude only)
+    efforts: list[str]
+    updated_at: Optional[datetime] = None
+    updated_by: Optional[str] = None
+    options: list[AIModelOptionOut]
+
+
+class AIModelUpdate(BaseModel):
+    model_id: str = Field(..., max_length=100)
+    effort: str = Field("medium", pattern=r"^(low|medium|high)$")
+
+
+class AIModelTestRequest(BaseModel):
+    model_id: str = Field(..., max_length=100)
+    effort: str = Field("low", pattern=r"^(low|medium|high)$")
+
+
+class AIModelTestOut(BaseModel):
+    ok: bool
+    latency_ms: Optional[int] = None
+    reply: Optional[str] = None
+    error: Optional[str] = None

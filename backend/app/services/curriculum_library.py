@@ -16,7 +16,7 @@ from typing import Optional
 
 from app.core.config import settings
 from app.models.models import Student, Subject
-from app.services import gcp
+from app.services import gcp, llm
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,8 @@ def _norm_state(state: Optional[str], country: str) -> str:
 
 def category(student: Student, subject: Subject) -> Optional[dict]:
     """Normalized sharing category, or None if this curriculum should not be shared."""
+    if subject.kind == "certification":
+        return None  # certifications (and any uploaded spec) stay private to the candidate
     if (subject.syllabus_text or "").strip():
         return None  # school-specific
     country = _norm_country(student.country)
@@ -200,7 +202,7 @@ async def publish(key: str, cat: dict, display: dict, framework: Optional[str], 
                  "sample_tests": []}
                 for u in units
             ],
-            "model": settings.vertex_model,
+            "model": llm.active_model_name(),
             "generated_at": now,
             "updated_at": now,
         })
