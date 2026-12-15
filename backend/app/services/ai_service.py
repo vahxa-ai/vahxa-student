@@ -755,7 +755,7 @@ Rules:
 - Work out every answer fully BEFORE writing the question. Each explanation must be a clean, final worked
   solution — no second-guessing, corrections or "let's re-check" — and every answer must be correct."""
 
-    data = _parse_json(await _call_llm(prompt, max_tokens=6000))
+    data = _parse_json(await _call_llm(prompt, max_tokens=8000))
     bank = []
     for i, q in enumerate(data.get("questions", [])):
         if not isinstance(q, dict):
@@ -806,9 +806,31 @@ _SELF_CORRECTION = re.compile(
 )
 
 
+_VERIFY_CHUNK = 5   # questions per checker call; the chunks run in parallel
+
+
 async def _verify_quiz(bank: list[dict]) -> list[dict]:
     """Independently re-solve every question (without the marked answers) and keep only those where the
-    solver agrees with the answer key. Catches wrong keys and questions with zero or several right options."""
+    solver agrees with the answer key. Catches wrong keys and questions with zero or several right options.
+    Small chunks run in parallel: much faster than one long call, and a chunk whose check fails only drops
+    its own questions instead of the whole bank."""
+    chunks = [bank[i:i + _VERIFY_CHUNK] for i in range(0, len(bank), _VERIFY_CHUNK)]
+    results = await asyncio.gather(*(_verify_chunk(c) for c in chunks), return_exceptions=True)
+    kept = []
+    for chunk, result in zip(chunks, results):
+        if isinstance(result, AIUnavailableError):
+            raise result
+        if isinstance(result, Exception):
+            logger.warning("Quiz verification chunk failed (%s: %s); dropping its %d questions",
+                           type(result).__name__, result, len(chunk))
+            continue
+        kept.extend(result)
+    if chunks and all(isinstance(r, Exception) for r in results):
+        raise results[0]       # nothing could be checked: report the real cause, not "0 questions passed"
+    return kept
+
+
+async def _verify_chunk(bank: list[dict]) -> list[dict]:
     if not bank:
         return bank
     listing = "\n\n".join(
@@ -826,7 +848,7 @@ than one option is correct.
 Return ONLY a JSON object, no markdown:
 {{"solutions": [{{"q": 0, "working": "brief working, including the check", "answer": index}}, ...]}}
 with one entry per question, in order."""
-    data = _parse_json(await _call_llm(prompt, max_tokens=250 * len(bank) + 500))
+    data = _parse_json(await _call_llm(prompt, max_tokens=400 * len(bank) + 500))
     solved = data.get("solutions", [])
     if not isinstance(solved, list) or len(solved) != len(bank):
         raise ValueError("quiz verification returned an unexpected number of answers")

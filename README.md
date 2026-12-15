@@ -10,28 +10,33 @@ An AI-powered personal planner for a single student — activities, subjects, de
 graph TB
     subgraph Client["🖥️ Frontend (React 18 + TypeScript)"]
         direction TB
-        UI["Pages\nDashboard · Activities · Academic Tracker\nAI Schedule · Profile · Settings"]
-        Store["Zustand Store\n(student profile)"]
-        AxiosClient["Axios API Client\n/services/api.ts"]
+        UI["Pages<br/>Sign-in · Student gate · Parental consent<br/>Dashboard · Profile · Activities · AI Schedule<br/>Study Planner (subjects · quizzes · sample tests · print notes)<br/>College Prep · Parent · Admin · Settings"]
+        Store["Zustand Store<br/>(signed-in user · student)"]
+        AxiosClient["Axios API Client<br/>services/api.ts"]
+        GSI["Google Sign-In button"]
         UI <--> Store
         UI --> AxiosClient
+        UI --> GSI
     end
 
-    subgraph Server["⚙️ Backend (FastAPI + Python)"]
+    subgraph Server["⚙️ Backend (FastAPI + Python) — also serves the built frontend"]
         direction TB
-        API["REST API\nfastapi · uvicorn"]
+        API["REST API /api<br/>fastapi · uvicorn<br/>session-cookie auth"]
 
         subgraph Routes["API Routes"]
-            R1["/student"]
-            R2["/activities"]
-            R3["/subjects"]
-            R4["/deadlines
-/subjects/{id}/curriculum"]
-            R5["/schedule"]
+            R1["Accounts<br/>/auth · /onboarding<br/>consent · /admin"]
+            R2["Planner<br/>/student · /activities<br/>/schedule · /deadlines"]
+            R3["Study<br/>/subjects · curriculum<br/>quizzes · sample tests"]
+            R4["College<br/>/college"]
         end
 
         subgraph Services["Services"]
-            AI["ai_service.py\nPlan prompt builder\nDeadline reminders"]
+            S1["auth.py · accounts.py<br/>Google ID-token check,<br/>sessions, consent status"]
+            S2["ai_service.py<br/>plans · reminders ·<br/>curriculum · quizzes"]
+            S3["college_ai.py<br/>admissions guide · roadmap ·<br/>recommendations"]
+            S4["curriculum_library.py<br/>shared curriculum cache"]
+            S5["email.py<br/>parental-consent mail"]
+            S6["gcp.py<br/>shared GCP credentials"]
         end
 
         ORM["SQLAlchemy ORM (async)"]
@@ -41,18 +46,24 @@ graph TB
     end
 
     subgraph Data["🗄️ Data Layer"]
-        DB[("SQLite\nstudent_aid.db\n─────────────\nstudent\nactivities\nsubjects\ncurriculum_units\ndeadlines")]
+        DB[("SQLite (dev) / Cloud SQL Postgres (prod)<br/>─────────────<br/>users · student · parental_consents<br/>activities · subjects · deadlines<br/>curriculum_units · quiz_attempts<br/>sample_tests · sample_test_attempts<br/>college_profiles · admissions_guides<br/>college_roadmaps · college_entries<br/>achievements · college_recommendations")]
     end
 
     subgraph External["☁️ External Services"]
-        VERTEX["Google Vertex AI\nGemma 4 26B (serverless)\nOpenAI-compatible API"]
-        FS[("Firestore\nshared curriculum library")]
+        GOOGLE["Google Identity Services<br/>Sign in with Google"]
+        VERTEX["Google Vertex AI<br/>Gemma 4 26B (serverless)<br/>OpenAI-compatible API"]
+        FS[("Firestore<br/>shared curriculum library")]
+        SMTP["SMTP (Gmail)<br/>outgoing email"]
     end
 
-    AxiosClient -->|"HTTP/JSON"| API
-    ORM -->|"aiosqlite"| DB
-    AI -->|"Chat completion"| VERTEX
-    Routes -->|"lookup / publish"| FS
+    GSI -->|"ID token"| GOOGLE
+    AxiosClient -->|"HTTP/JSON + cookie"| API
+    ORM -->|"aiosqlite / asyncpg"| DB
+    S1 -->|"verify ID token"| GOOGLE
+    S2 -->|"chat completion"| VERTEX
+    S3 -->|"chat completion"| VERTEX
+    S4 -->|"lookup / publish"| FS
+    S5 -->|"send"| SMTP
 
     style Client fill:#EEF2FF,stroke:#6366F1,color:#1e1b4b
     style Server fill:#F0FDF4,stroke:#22C55E,color:#14532d

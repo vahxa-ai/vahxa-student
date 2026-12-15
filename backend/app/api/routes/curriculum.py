@@ -73,6 +73,7 @@ def _ai_http_error(e: Exception) -> HTTPException:
     if isinstance(e, ai_service.AIUnavailableError):
         return HTTPException(status_code=503, detail=str(e))
     if isinstance(e, (ValueError, KeyError, TypeError)):
+        logger.warning("AI response could not be used: %s: %s", type(e).__name__, e, exc_info=e)
         return HTTPException(status_code=502, detail="The AI returned an unexpected format. Please try again.")
     if isinstance(e, (RuntimeError, OSError)):
         return HTTPException(status_code=502, detail=f"AI request failed: {e}")

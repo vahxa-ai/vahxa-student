@@ -231,7 +231,10 @@ async def _gemma(model: str, prompt: str, max_tokens: int) -> str:
             continue
         if response.is_error:
             raise RuntimeError(f"Vertex AI request failed ({response.status_code}): {response.text[:500]}")
-        return response.json()["choices"][0]["message"]["content"]
+        choice = response.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            logger.warning("%s hit max_tokens (%s) — output is truncated", model, max_tokens)
+        return choice["message"]["content"]
     raise RuntimeError(f"The AI service is temporarily unavailable — please try again. ({last_error})")
 
 
