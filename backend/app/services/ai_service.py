@@ -1050,6 +1050,114 @@ async def _verify_written_chunked(questions: list[dict]) -> list[dict]:
     return kept
 
 
+# The paper is read in parts, a few at a time: one call for a whole paper had to write far more than a single
+# request can finish in time (Gemma requests time out after 3 minutes).
+_QUESTION_SET_PART_CHARS = 7_000
+_QUESTION_SET_PART_TOKENS = 6_000
+_QUESTION_SET_CONCURRENCY = 4
+_MAX_ANSWER_KEY_CHARS = 15_000
+
+# A line that starts a question: "1.", "12)", "Q3", "Question 4", "(5)"
+_QUESTION_START = re.compile(r"^[ \t]*(?:Q(?:uestion)?[ \t]*\d{1,3}\b|\(?\d{1,3}[.)][ \t])", re.IGNORECASE | re.MULTILINE)
+# A heading that starts an answer key / mark scheme section
+_ANSWER_KEY_HEADING = re.compile(
+    r"^[ \t]*(?:answer[ \t]*keys?|answers(?:[ \t]+and[ \t]+solutions)?|answer[ \t]*sheet|mark(?:ing)?[ \t]*schemes?"
+    r"|(?:worked[ \t]+)?solutions|memorandum|memo)[ \t]*[:.\-–]?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _split_answer_key(text: str) -> tuple[str, str]:
+    """Split off an answer key / mark scheme section at the end of the document (so every part can use it)."""
+    matches = [m for m in _ANSWER_KEY_HEADING.finditer(text) if m.start() >= len(text) * 0.3]
+    if not matches:
+        return text, ""
+    cut = matches[0].start()
+    return text[:cut].rstrip(), text[cut:].strip()[:_MAX_ANSWER_KEY_CHARS]
+
+
+def _split_parts(text: str, size: int = _QUESTION_SET_PART_CHARS) -> list[str]:
+    """Split the questions into parts of about `size` characters, cutting where a question starts if possible
+    (else at a blank line, else at a line break), so a question is rarely split between two parts."""
+    parts, pos = [], 0
+    while len(text) - pos > size:
+        lo, hi = pos + size // 3, pos + size
+        window = text[lo:hi]
+        starts = [m.start() for m in _QUESTION_START.finditer(window)]
+        cut = None
+        if starts:
+            cut = lo + starts[-1]
+        else:
+            for sep in ("\n\n", "\n"):
+                i = window.rfind(sep)
+                if i != -1:
+                    cut = lo + i + len(sep)
+                    break
+        cut = cut or hi
+        parts.append(text[pos:cut].strip())
+        pos = cut
+    parts.append(text[pos:].strip())
+    return [p for p in parts if p]
+
+
+def _question_set_prompt(student: Student, subject: Subject, filename: str, part: str, n: int, of: int,
+                         answer_key: str) -> str:
+    where = f"part {n} of {of} of the document" if of > 1 else "the document"
+    key_block = (f"""
+The document ends with this answer key / mark scheme. Use it for the questions in this part:
+---- ANSWER KEY START ----
+{answer_key}
+---- ANSWER KEY END ----
+""" if answer_key else "")
+    fragment_rule = ("\n- This is one part of a longer document: if it begins in the middle of a question (the end of "
+                     "one from the previous part), ignore that fragment." if of > 1 else "")
+    return f"""You are an experienced teacher turning a question paper into an online practice test.
+
+{_curriculum_context(student, subject)}
+Uploaded file: {filename}
+
+The text below is {where}, as extracted from the file (layout, numbering and symbols may be a little garbled).
+---- TEXT START ----
+{part}
+---- TEXT END ----
+{key_block}
+Find the questions in this text and copy them faithfully, in order — keep their wording, numbers and data; only
+fix obvious text-extraction damage. Treat each separately marked sub-part, e.g. 3(a) and 3(b), as its own question,
+repeating any shared stem or data it needs so it is self-contained. If the document gives answers, worked
+solutions or a mark scheme, use them.
+
+Classify each question:
+- "mcq": it has 2 to 6 answer options to choose from (true/false counts, with options ["True", "False"]).
+- "short": a written answer worth up to about 3 marks.
+- "long": a longer written answer (extended problem, essay, analysis).
+
+Leave a question out (and list it under "skipped") if it cannot be answered from text alone — e.g. it depends on a
+diagram, graph, image, map or table that is missing from the text — or if it is too garbled to recover.
+
+Return ONLY a JSON object, no markdown, in exactly this shape:
+{{
+  "title": "the paper's title if this text shows it, else \"\"",
+  "duration_minutes": time allowed if this text states it, else null,
+  "instructions": "the paper's instructions to candidates (short) if this text shows them, else \"\"",
+  "questions": [
+    {{"type": "mcq", "question": "…", "options": ["…", "…", "…", "…"], "answer": 0-based index of the correct option,
+      "answer_from_document": true if the document's own key gives this answer, "explanation": "one or two sentences",
+      "marks": marks shown in the paper, else 1}},
+    {{"type": "short" or "long", "question": "…", "marks": marks shown in the paper,
+      "answer_from_document": true if the document's own solution or mark scheme gives this answer,
+      "model_answer": "model answer / worked solution — complete but concise",
+      "marking_points": [{{"point": "what earns the mark(s)", "marks": 1}}]}}
+  ],
+  "skipped": [{{"question": "first few words of the question", "reason": "short reason"}}]
+}}
+Rules:
+- Options: copy them without their letters/numbers ("A)", "(i)", …).
+- Written questions: marking_points list what earns each mark, like a real mark scheme (follow the document's
+  mark scheme when there is one); their marks add up to the question's marks. If the paper shows no marks, choose
+  sensible ones.{fragment_rule}
+- Work out every answer you write yourself fully BEFORE writing it. Answers and explanations must be clean, final
+  and correct — no second-guessing or corrections. Plain text and Unicode math (x², √, π, ≤) — no LaTeX."""
+
+
 async def extract_question_set(student: Student, subject: Subject, text: str, filename: str) -> tuple[dict, list[str]]:
     """Turn the text of an uploaded question paper into a practice paper in the sample-test format
     (see generate_sample_test), plus notes for the student about anything left out.
@@ -1063,54 +1171,35 @@ async def extract_question_set(student: Student, subject: Subject, text: str, fi
         text = text[:_MAX_QUESTION_SET_CHARS]
         notes.append("The document is long, so only its first part was read.")
 
-    prompt = f"""You are an experienced teacher turning a question paper into an online practice test.
+    body, answer_key = _split_answer_key(text)
+    parts = _split_parts(body)
+    gate = asyncio.Semaphore(_QUESTION_SET_CONCURRENCY)
 
-{_curriculum_context(student, subject)}
-Uploaded file: {filename}
+    async def read_part(i: int, part: str) -> dict:
+        async with gate:
+            prompt = _question_set_prompt(student, subject, filename, part, i + 1, len(parts), answer_key)
+            return _parse_json(await _call_llm(prompt, max_tokens=_QUESTION_SET_PART_TOKENS))
 
-The text below was extracted from the document (layout, numbering and symbols may be a little garbled).
----- DOCUMENT START ----
-{text}
----- DOCUMENT END ----
+    results = await asyncio.gather(*(read_part(i, p) for i, p in enumerate(parts)), return_exceptions=True)
+    for r in results:
+        if isinstance(r, AIUnavailableError):
+            raise r
+    if all(isinstance(r, Exception) for r in results):
+        raise results[0]
+    failed = [r for r in results if isinstance(r, Exception)]
+    for r in failed:
+        logger.warning("Reading part of a question paper failed (%s: %s)", type(r).__name__, r)
+    if failed:
+        notes.append(f"{len(failed)} of {len(parts)} parts of the document couldn't be read, so some questions may be "
+                     "missing. Try uploading it again.")
 
-Find the questions in this document and copy them faithfully, in order — keep their wording, numbers and data;
-only fix obvious text-extraction damage. Take at most {MAX_QUESTION_SET_QUESTIONS} questions. Treat each separately
-marked sub-part, e.g. 3(a) and 3(b), as its own question, repeating any shared stem or data it needs so it is
-self-contained. If the document contains an answer key, worked solutions or a mark scheme, use them.
-
-Classify each question:
-- "mcq": it has 2 to 6 answer options to choose from (true/false counts, with options ["True", "False"]).
-- "short": a written answer worth up to about 3 marks.
-- "long": a longer written answer (extended problem, essay, analysis).
-
-Leave a question out (and list it under "skipped") if it cannot be answered from text alone — e.g. it depends on a
-diagram, graph, image, map or table that is missing from the text — or if it is too garbled to recover.
-
-Return ONLY a JSON object, no markdown, in exactly this shape:
-{{
-  "title": "the paper's title, or a short descriptive one",
-  "duration_minutes": time allowed as stated in the paper, else your estimate,
-  "instructions": "the paper's instructions to candidates (short), or \"\"",
-  "questions": [
-    {{"type": "mcq", "question": "…", "options": ["…", "…", "…", "…"], "answer": 0-based index of the correct option,
-      "answer_from_document": true if the document's own key gives this answer, "explanation": "why it is right",
-      "marks": marks shown in the paper, else 1}},
-    {{"type": "short" or "long", "question": "…", "marks": marks shown in the paper,
-      "answer_from_document": true if the document's own solution or mark scheme gives this answer,
-      "model_answer": "full model answer / worked solution",
-      "marking_points": [{{"point": "what earns the mark(s)", "marks": 1}}]}}
-  ],
-  "skipped": [{{"question": "first few words of the question", "reason": "short reason"}}]
-}}
-Rules:
-- Options: copy them without their letters/numbers ("A)", "(i)", …).
-- Written questions: marking_points list what earns each mark, like a real mark scheme (follow the document's
-  mark scheme when there is one); their marks add up to the question's marks. If the paper shows no marks, choose
-  sensible ones.
-- Work out every answer you write yourself fully BEFORE writing it. Answers and explanations must be clean, final
-  and correct — no second-guessing or corrections. Plain text and Unicode math (x², √, π, ≤) — no LaTeX."""
-
-    data = _parse_json(await _call_llm(prompt, max_tokens=14000))
+    read = [r for r in results if isinstance(r, dict)]
+    first = lambda key: next((r.get(key) for r in read if r.get(key)), None)
+    data = {
+        "title": first("title"), "duration_minutes": first("duration_minutes"), "instructions": first("instructions"),
+        "questions": [q for r in read for q in (r.get("questions") or [])],
+        "skipped": [s for r in read for s in (r.get("skipped") or [])],
+    }
 
     mcq_doc, mcq_ai, written_doc, written_ai = [], [], [], []
     order: list[dict] = []          # every usable question, in document order
@@ -1165,7 +1254,7 @@ Rules:
                      f"{'them' if len(rejected) != 1 else 'it'} and the worked answer couldn't be confirmed.")
     if garbled:
         notes.append(f"{count(garbled)} left out because {'they' if garbled != 1 else 'it'} couldn't be read cleanly.")
-    if len(data.get("questions") or []) >= MAX_QUESTION_SET_QUESTIONS:
+    if len(data.get("questions") or []) > MAX_QUESTION_SET_QUESTIONS:
         notes.append(f"Only the first {MAX_QUESTION_SET_QUESTIONS} questions were used. Split a longer paper into parts.")
 
     sections, total = [], 0
