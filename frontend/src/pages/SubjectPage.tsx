@@ -11,6 +11,7 @@ import { subjectApi, curriculumApi, quizApi, sampleTestApi, apiErrorMessage } fr
 import type { Subject, Curriculum, CurriculumUnit, PracticeQuestion, AttemptSummary, SampleTestList } from "../types";
 import { UnitLabPanel } from "../components/certification/UnitLabPanel";
 import { ProjectDownload } from "../components/certification/ProjectDownload";
+import { QuestionPapersCard } from "../components/practice/QuestionPapersCard";
 
 // ─── Practice questions ───────────────────────────────────────────────────────
 
@@ -924,6 +925,8 @@ export const SubjectPage: React.FC = () => {
           </ol>
         )}
       </div>
+
+      <QuestionPapersCard subjectId={subjectId} />
 
       {history.length > 0 && (
         <div className="bg-white rounded-xl shadow-sm border border-gray-100 mt-5">

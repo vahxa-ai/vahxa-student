@@ -275,6 +275,20 @@ class SampleTest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class QuestionSet(Base):
+    """A question paper the student uploaded (PDF, Word or text) to practise, turned into the same paper JSON as a
+    SampleTest (answer key and marking scheme included). Private to the student: never shared via the library."""
+    __tablename__ = "question_sets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    student_id: Mapped[int] = mapped_column(ForeignKey("student.id"), nullable=False, index=True)
+    subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    paper_json: Mapped[str] = mapped_column(Text, nullable=False)
+    notes_json: Mapped[str] = mapped_column(Text, default="[]")       # what couldn't be used (skipped questions…)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class SampleTestAttempt(Base):
     """A student's attempt at a sample test. The paper is snapshotted so history survives regeneration."""
     __tablename__ = "sample_test_attempts"
@@ -284,6 +298,7 @@ class SampleTestAttempt(Base):
     subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False, index=True)
     unit_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)        # informational; unit may be regenerated
     sample_test_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    question_set_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)   # an uploaded paper instead
     unit_title: Mapped[str] = mapped_column(String(200), nullable=False)
     number: Mapped[int] = mapped_column(Integer, nullable=False)
     paper_json: Mapped[str] = mapped_column(Text, nullable=False)

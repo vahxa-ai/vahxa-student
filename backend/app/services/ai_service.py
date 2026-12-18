@@ -840,8 +840,8 @@ async def _verify_chunk(bank: list[dict]) -> list[dict]:
     prompt = f"""You are a meticulous exam checker. Solve each multiple-choice question below independently, from
 scratch. Do not trust the options: first work out the answer yourself (for calculations, find EVERY unknown and
 substitute your result back into the original equations to check it), then compare with the options.
-For each question give the index (0-3) of the single correct option, or -1 if no option is fully correct or more
-than one option is correct.
+For each question give the 0-based index of the single correct option, or -1 if no option is fully correct or
+more than one option is correct.
 
 {listing}
 
@@ -862,7 +862,7 @@ _SECTION_TYPES = ("mcq", "short", "long")
 _MIN_PER_SECTION = {"mcq": 4, "short": 2, "long": 1}
 
 
-def _clean_written(q: dict) -> Optional[dict]:
+def _clean_written(q: dict, max_marks: int = 10, max_point_marks: int = 5) -> Optional[dict]:
     question = str(q.get("question", "")).strip()
     model_answer = str(q.get("model_answer", "")).strip()
     if not question or not model_answer or _SELF_CORRECTION.search(model_answer):
@@ -871,9 +871,10 @@ def _clean_written(q: dict) -> Optional[dict]:
     for p in q.get("marking_points", []) or []:
         if isinstance(p, dict) and str(p.get("point", "")).strip():
             m = p.get("marks", 1)
-            points.append({"point": str(p["point"]).strip(), "marks": m if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= 5 else 1})
+            points.append({"point": str(p["point"]).strip(),
+                           "marks": m if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= max_point_marks else 1})
     marks = sum(p["marks"] for p in points) if points else q.get("marks")
-    if not isinstance(marks, int) or isinstance(marks, bool) or not 1 <= marks <= 10:
+    if not isinstance(marks, int) or isinstance(marks, bool) or not 1 <= marks <= max_marks:
         return None
     if not points:
         points = [{"point": "Complete, correct answer as in the model answer", "marks": marks}]
@@ -1019,6 +1020,173 @@ Rules:
         "total_marks": total,
         "sections": sections,
     }
+
+
+# ─── Uploaded question papers ─────────────────────────────────────────────────
+
+MAX_QUESTION_SET_QUESTIONS = 40
+_MAX_QUESTION_SET_CHARS = 60_000
+_SECTION_TITLES = {"mcq": "Multiple Choice", "short": "Short Answer", "long": "Extended Response"}
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+async def _verify_written_chunked(questions: list[dict]) -> list[dict]:
+    chunks = [questions[i:i + _VERIFY_CHUNK] for i in range(0, len(questions), _VERIFY_CHUNK)]
+    results = await asyncio.gather(*(_verify_written(c) for c in chunks), return_exceptions=True)
+    kept = []
+    for chunk, result in zip(chunks, results):
+        if isinstance(result, AIUnavailableError):
+            raise result
+        if isinstance(result, Exception):
+            logger.warning("Written-answer verification chunk failed (%s: %s); dropping its %d questions",
+                           type(result).__name__, result, len(chunk))
+            continue
+        kept.extend(result)
+    if chunks and all(isinstance(r, Exception) for r in results):
+        raise results[0]
+    return kept
+
+
+async def extract_question_set(student: Student, subject: Subject, text: str, filename: str) -> tuple[dict, list[str]]:
+    """Turn the text of an uploaded question paper into a practice paper in the sample-test format
+    (see generate_sample_test), plus notes for the student about anything left out.
+    Answers come from the document's own answer key / mark scheme when it has one; otherwise the model works
+    them out and an independent check must confirm them, or the question is left out."""
+    if not _vertex_configured():
+        raise AIUnavailableError("Reading question papers requires an AI model to be configured.")
+
+    notes: list[str] = []
+    if len(text) > _MAX_QUESTION_SET_CHARS:
+        text = text[:_MAX_QUESTION_SET_CHARS]
+        notes.append("The document is long, so only its first part was read.")
+
+    prompt = f"""You are an experienced teacher turning a question paper into an online practice test.
+
+{_curriculum_context(student, subject)}
+Uploaded file: {filename}
+
+The text below was extracted from the document (layout, numbering and symbols may be a little garbled).
+---- DOCUMENT START ----
+{text}
+---- DOCUMENT END ----
+
+Find the questions in this document and copy them faithfully, in order — keep their wording, numbers and data;
+only fix obvious text-extraction damage. Take at most {MAX_QUESTION_SET_QUESTIONS} questions. Treat each separately
+marked sub-part, e.g. 3(a) and 3(b), as its own question, repeating any shared stem or data it needs so it is
+self-contained. If the document contains an answer key, worked solutions or a mark scheme, use them.
+
+Classify each question:
+- "mcq": it has 2 to 6 answer options to choose from (true/false counts, with options ["True", "False"]).
+- "short": a written answer worth up to about 3 marks.
+- "long": a longer written answer (extended problem, essay, analysis).
+
+Leave a question out (and list it under "skipped") if it cannot be answered from text alone — e.g. it depends on a
+diagram, graph, image, map or table that is missing from the text — or if it is too garbled to recover.
+
+Return ONLY a JSON object, no markdown, in exactly this shape:
+{{
+  "title": "the paper's title, or a short descriptive one",
+  "duration_minutes": time allowed as stated in the paper, else your estimate,
+  "instructions": "the paper's instructions to candidates (short), or \"\"",
+  "questions": [
+    {{"type": "mcq", "question": "…", "options": ["…", "…", "…", "…"], "answer": 0-based index of the correct option,
+      "answer_from_document": true if the document's own key gives this answer, "explanation": "why it is right",
+      "marks": marks shown in the paper, else 1}},
+    {{"type": "short" or "long", "question": "…", "marks": marks shown in the paper,
+      "answer_from_document": true if the document's own solution or mark scheme gives this answer,
+      "model_answer": "full model answer / worked solution",
+      "marking_points": [{{"point": "what earns the mark(s)", "marks": 1}}]}}
+  ],
+  "skipped": [{{"question": "first few words of the question", "reason": "short reason"}}]
+}}
+Rules:
+- Options: copy them without their letters/numbers ("A)", "(i)", …).
+- Written questions: marking_points list what earns each mark, like a real mark scheme (follow the document's
+  mark scheme when there is one); their marks add up to the question's marks. If the paper shows no marks, choose
+  sensible ones.
+- Work out every answer you write yourself fully BEFORE writing it. Answers and explanations must be clean, final
+  and correct — no second-guessing or corrections. Plain text and Unicode math (x², √, π, ≤) — no LaTeX."""
+
+    data = _parse_json(await _call_llm(prompt, max_tokens=14000))
+
+    mcq_doc, mcq_ai, written_doc, written_ai = [], [], [], []
+    order: list[dict] = []          # every usable question, in document order
+    garbled = 0
+    for q in (data.get("questions") or [])[:MAX_QUESTION_SET_QUESTIONS]:
+        if not isinstance(q, dict):
+            garbled += 1
+            continue
+        kind = q.get("type")
+        from_doc = q.get("answer_from_document") is True
+        if kind == "mcq":
+            question = str(q.get("question", "")).strip()
+            options = [str(o).strip() for o in q.get("options", []) or [] if str(o).strip()]
+            answer, marks = q.get("answer"), q.get("marks", 1)
+            explanation = str(q.get("explanation", "")).strip()
+            if not (question and 2 <= len(options) <= 6 and len({o.lower() for o in options}) == len(options)
+                    and _is_int(answer) and 0 <= answer < len(options)):
+                garbled += 1
+                continue
+            item = {"type": "mcq", "question": question, "options": options, "answer": answer,
+                    "explanation": "" if _SELF_CORRECTION.search(explanation) else explanation,
+                    "marks": marks if _is_int(marks) and 1 <= marks <= 10 else 1}
+            (mcq_doc if from_doc else mcq_ai).append(item)
+        elif kind in ("short", "long"):
+            item = _clean_written(q, max_marks=30, max_point_marks=10)
+            if not item:
+                garbled += 1
+                continue
+            item["type"] = kind
+            (written_doc if from_doc else written_ai).append(item)
+        else:
+            garbled += 1
+            continue
+        order.append(item)
+
+    # Answers the model worked out itself must pass an independent check; the document's own key is trusted
+    mcq_ok, written_ok = await asyncio.gather(_verify_quiz(mcq_ai), _verify_written_chunked(written_ai))
+    rejected = {id(q) for q in mcq_ai + written_ai} - {id(q) for q in mcq_ok + written_ok}
+    questions = [q for q in order if id(q) not in rejected]
+    if not questions:
+        raise ValueError("no usable questions were found in the uploaded paper")
+
+    def count(n: int) -> str:
+        return f"{n} question{'s' if n != 1 else ''}"
+
+    skipped = [s for s in data.get("skipped") or [] if isinstance(s, dict)]
+    if skipped:
+        reasons = sorted({str(s.get("reason", "")).strip().rstrip(".").lower() for s in skipped} - {""})
+        notes.append(f"{count(len(skipped))} left out" + (f" ({'; '.join(reasons[:3])})." if reasons else "."))
+    if rejected:
+        notes.append(f"{count(len(rejected))} left out: the paper has no answer key for "
+                     f"{'them' if len(rejected) != 1 else 'it'} and the worked answer couldn't be confirmed.")
+    if garbled:
+        notes.append(f"{count(garbled)} left out because {'they' if garbled != 1 else 'it'} couldn't be read cleanly.")
+    if len(data.get("questions") or []) >= MAX_QUESTION_SET_QUESTIONS:
+        notes.append(f"Only the first {MAX_QUESTION_SET_QUESTIONS} questions were used. Split a longer paper into parts.")
+
+    sections, total = [], 0
+    for letter, kind in zip("ABC", [k for k in _SECTION_TYPES if any(q["type"] == k for q in questions)]):
+        qs = []
+        for n, q in enumerate((q for q in questions if q["type"] == kind), 1):
+            q = {k: v for k, v in q.items() if k != "type"}
+            q["id"] = f"{letter}{n}"
+            total += q["marks"]
+            qs.append(q)
+        sections.append({"id": letter, "title": f"Section {letter}: {_SECTION_TITLES[kind]}", "type": kind,
+                         "instructions": "", "questions": qs})
+    duration = data.get("duration_minutes")
+    paper = {
+        "title": str(data.get("title") or filename).strip()[:200],
+        "duration_minutes": duration if _is_int(duration) and 5 <= duration <= 300 else max(10, min(180, total * 2)),
+        "instructions": str(data.get("instructions") or "").strip()[:2000],
+        "total_marks": total,
+        "sections": sections,
+    }
+    return paper, notes
 
 
 # ─── Certifications: architecture, implementations and hands-on labs ──────────

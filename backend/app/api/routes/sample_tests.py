@@ -111,7 +111,7 @@ def _attempt_out(a: SampleTestAttempt) -> SampleTestAttemptOut:
                                      instructions=sec.get("instructions", ""), marks=_section_marks(sec), questions=qs))
     total = (a.mcq_score or 0) + (a.written_score or 0) if a.marked_at else None
     return SampleTestAttemptOut(
-        id=a.id, subject_id=a.subject_id, unit_title=a.unit_title, number=a.number, title=paper["title"],
+        id=a.id, subject_id=a.subject_id, source="upload" if a.question_set_id else "sample", unit_title=a.unit_title, number=a.number, title=paper["title"],
         instructions=paper.get("instructions", ""), duration_minutes=paper["duration_minutes"],
         total_marks=a.total_marks, time_limit_minutes=a.time_limit_minutes, started_at=a.started_at,
         expires_at=_expires_at(a), submitted_at=a.submitted_at, marked_at=a.marked_at, timed_out=a.timed_out,
@@ -222,7 +222,7 @@ async def submit_sample_test(attempt_id: int, payload: SampleTestSubmitRequest,
         for q in sec["questions"]:
             given = payload.answers.get(q["id"])
             if sec["type"] == "mcq":
-                if isinstance(given, int) and not isinstance(given, bool) and 0 <= given < 4:
+                if isinstance(given, int) and not isinstance(given, bool) and 0 <= given < len(q["options"]):
                     answers[q["id"]] = given
                     mcq_score += q["marks"] if given == q["answer"] else 0
             elif isinstance(given, str) and given.strip():
@@ -233,6 +233,8 @@ async def submit_sample_test(attempt_id: int, payload: SampleTestSubmitRequest,
     a.answers_json = json.dumps(answers)
     a.mcq_score = mcq_score
     a.submitted_at = now
+    if all(sec["type"] == "mcq" for sec in paper["sections"]):     # nothing to self-mark
+        a.written_score, a.marked_at = 0, now
     await db.flush()
     return _attempt_out(a)
 

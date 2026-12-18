@@ -309,6 +309,26 @@ export interface SampleTestList {
   limit: number;
 }
 
+/** A question paper the student uploaded to practise (private to them). */
+export interface QuestionSet {
+  id: number;
+  filename: string;
+  title: string;
+  duration_minutes: number;
+  total_marks: number;
+  sections: { title: string; type: SectionType; questions: number; marks: number }[];
+  notes: string[];
+  created_at: string;
+  attempts: number;
+  best_percent: number | null;
+  in_progress_attempt_id: number | null;
+}
+
+export interface QuestionSetList {
+  sets: QuestionSet[];
+  limit: number;
+}
+
 export interface STQuestion {
   id: string;
   type: SectionType;
@@ -337,6 +357,7 @@ export interface STSection {
 export interface SampleTestAttempt {
   id: number;
   subject_id: number;
+  source: "sample" | "upload";
   unit_title: string;
   number: number;
   title: string;
