@@ -4,7 +4,7 @@ import { ArrowLeft, Check, CheckCircle2, Clock, FileText, Loader2, Printer, X } 
 import { sampleTestApi, apiErrorMessage } from "../services/api";
 import type { SampleTestAttempt, STQuestion } from "../types";
 
-const LETTERS = ["A", "B", "C", "D"];
+const LETTERS = ["A", "B", "C", "D", "E", "F"];
 type Answers = Record<string, number | string | null>;
 
 // Answers are kept locally until submit, so a reload doesn't lose them
@@ -224,7 +224,7 @@ export const SampleTestPage: React.FC = () => {
 
       {/* Paper header */}
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5 sm:p-6 mb-5 print:shadow-none print:border-0 print:p-0">
-        <p className="text-xs font-semibold text-indigo-500 uppercase tracking-wide flex items-center gap-1.5"><FileText size={13} /> Sample Test {attempt.number} · {attempt.unit_title}</p>
+        <p className="text-xs font-semibold text-indigo-500 uppercase tracking-wide flex items-center gap-1.5"><FileText size={13} /> {attempt.source === "upload" ? `Your question paper · ${attempt.unit_title}` : `Sample Test ${attempt.number} · ${attempt.unit_title}`}</p>
         <h1 className="text-xl sm:text-2xl font-bold text-gray-800 mt-1">{attempt.title}</h1>
         <p className="text-sm text-gray-500 mt-1">{attempt.total_marks} marks · suggested time {attempt.duration_minutes} minutes</p>
         {attempt.instructions && <p className="text-sm text-gray-700 mt-3 whitespace-pre-line">{attempt.instructions}</p>}
@@ -234,15 +234,20 @@ export const SampleTestPage: React.FC = () => {
       {/* Scores */}
       {submitted && (
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5 mb-5 print:hidden">
-          <div className="grid grid-cols-3 gap-3 text-center">
+          {/* Uploaded papers may have only multiple choice or only written questions */}
+          <div className={`grid ${attempt.mcq_marks && attempt.written_marks ? "grid-cols-3" : "grid-cols-2"} gap-3 text-center`}>
+            {attempt.mcq_marks > 0 && (
             <div>
               <p className="text-2xl font-extrabold text-gray-800">{attempt.mcq_score}<span className="text-base text-gray-400">/{attempt.mcq_marks}</span></p>
               <p className="text-xs text-gray-500">Multiple choice</p>
             </div>
+            )}
+            {attempt.written_marks > 0 && (
             <div>
               <p className="text-2xl font-extrabold text-gray-800">{marking ? writtenAwarded : attempt.written_score}<span className="text-base text-gray-400">/{attempt.written_marks}</span></p>
               <p className="text-xs text-gray-500">Written {marking ? "(marking…)" : "(self-marked)"}</p>
             </div>
+            )}
             <div>
               {attempt.total_score !== null && !marking ? (
                 <>
@@ -262,9 +267,9 @@ export const SampleTestPage: React.FC = () => {
           {attempt.timed_out && <p className="text-xs text-rose-500 text-center mt-2">Submitted after the time limit.</p>}
           {marking ? (
             <p className="text-sm text-indigo-700 bg-indigo-50 rounded-lg px-3 py-2 mt-4">
-              Multiple choice is marked. Now mark your written answers below: compare with the model answer and tick each point you earned.
+              {attempt.mcq_marks > 0 ? "Multiple choice is marked. Now mark" : "Now mark"} your written answers below: compare with the model answer and tick each point you earned.
             </p>
-          ) : (
+          ) : attempt.written_marks > 0 && (
             <button onClick={() => setEditingMarks(true)} className="block mx-auto mt-3 text-xs text-gray-500 hover:text-indigo-600">Change my marks</button>
           )}
         </div>

@@ -594,6 +594,7 @@ class STSectionOut(BaseModel):
 class SampleTestAttemptOut(BaseModel):
     id: int
     subject_id: int
+    source: str = "sample"                          # sample (generated) | upload (the student's own paper)
     unit_title: str
     number: int
     title: str
@@ -612,6 +613,26 @@ class SampleTestAttemptOut(BaseModel):
     written_marks: int
     total_score: Optional[int]                      # once written answers are self-marked
     sections: list[STSectionOut]
+
+
+class QuestionSetOut(BaseModel):
+    """An uploaded question paper (answers are never included here)."""
+    id: int
+    filename: str
+    title: str
+    duration_minutes: int
+    total_marks: int
+    sections: list[SampleTestSectionSummary]
+    notes: list[str] = []
+    created_at: datetime
+    attempts: int = 0
+    best_percent: Optional[int] = None
+    in_progress_attempt_id: Optional[int] = None
+
+
+class QuestionSetListOut(BaseModel):
+    sets: list[QuestionSetOut]
+    limit: int
 
 
 class SampleTestStartRequest(BaseModel):

@@ -20,6 +20,7 @@ import type {
   AttemptSummary,
   SampleTestList,
   SampleTestAttempt,
+  QuestionSetList,
   CollegeProfile,
   AdmissionsGuide,
   Roadmap,
@@ -218,6 +219,23 @@ export const sampleTestApi = {
     api.post<SampleTestAttempt>(`/sample-test-attempts/${attemptId}/submit`, { answers }).then((r) => r.data),
   selfMark: (attemptId: number, marks: Record<string, number>) =>
     api.post<SampleTestAttempt>(`/sample-test-attempts/${attemptId}/self-mark`, { marks }).then((r) => r.data),
+};
+
+// --- Uploaded question papers (practised like sample tests) ---
+export const questionSetApi = {
+  list: (subjectId: number) =>
+    api.get<QuestionSetList>(`/subjects/${subjectId}/question-sets`).then((r) => r.data),
+  /** The AI reads the paper and checks its answers: this can take a few minutes. */
+  upload: (subjectId: number, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return api.post<QuestionSetList>(`/subjects/${subjectId}/question-sets`, form, {
+      headers: { "Content-Type": "multipart/form-data" }, timeout: 600_000,
+    }).then((r) => r.data);
+  },
+  remove: (setId: number) => api.delete(`/question-sets/${setId}`),
+  start: (setId: number, timed: boolean) =>
+    api.post<SampleTestAttempt>(`/question-sets/${setId}/attempts`, { timed }).then((r) => r.data),
 };
 
 // --- College prep ---
